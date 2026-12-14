@@ -319,6 +319,41 @@ class MaintainerTests(TestCase):
             pr = _make_pr(reviews=[approval, _review(author=login, state=state, submitted_at="2026-12-01T11:50:00Z")])
             self.assertFalse(_evaluate_pr(pr, maintainers={"alice", "bob"}, now=NOW)["maintainer_approved_on_head"])
 
+    def test_admin_objection_blocks_clean_bug_until_same_admin_resolves_it(self):
+        final = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=pass -->"
+        for login in ("alice", "review-bot"):
+            with self.subTest(login=login):
+                reviewers = {"alice", "bob", "review-bot"}
+                reviews = [
+                    _review(author=login, state="CHANGES_REQUESTED", submitted_at="2026-12-01T11:10:00Z"),
+                    _review(author="bob", state="APPROVED"),
+                    _review(state="APPROVED", body=final),
+                ]
+                result = _evaluate_pr(_make_pr(reviews=reviews), maintainers=reviewers, now=NOW)
+                self.assertEqual(result["action"], "waiting_author")
+                self.assertFalse(result["merge_eligibility"]["eligible"])
+                self.assertTrue(any("CHANGES_REQUESTED" in b for b in result["merge_eligibility"]["blockers"]))
+                for state in ("APPROVED", "DISMISSED"):
+                    resolved = _review(author=login, state=state, submitted_at="2026-12-01T11:45:00Z")
+                    result = _evaluate_pr(_make_pr(reviews=reviews + [resolved]), maintainers=reviewers, now=NOW)
+                    self.assertTrue(result["merge_eligibility"]["eligible"])
+
+    def test_bug_approval_rechecks_objections_before_posting(self):
+        args = scan.build_parser().parse_args([
+            "--reviewer", "review-bot", "post-review", "72", SHA_A, "--kind", "bug",
+            "--event", "APPROVE", "--verdict", "pass", "--body", "ok",
+        ])
+        pr = _make_pr(reviews=[_review(author="alice", state="CHANGES_REQUESTED")])
+        with (
+            mock.patch.object(scan, "load_local_config", return_value={}),
+            mock.patch.object(scan, "fetch_single_pr", return_value=pr),
+            mock.patch.object(scan, "fetch_maintainers", return_value={"alice"}),
+            mock.patch.object(scan, "run_gh") as run,
+        ):
+            with self.assertRaisesRegex(scan.CommandError, "CHANGES_REQUESTED"):
+                scan.cmd_post_review(args)
+            run.assert_not_called()
+
     def test_old_handoff_stays_binding_even_after_automation_pass(self):
         wait = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=needs_dash -->"
         final = f"<!-- xdial-review head={SHA_A} base=main kind=bug verdict=pass -->"

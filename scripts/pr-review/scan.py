@@ -613,21 +613,33 @@ def fetch_maintainers(repo: str) -> set[str]:
     raise CommandError(f"cannot establish complete repository admin list for {repo}")
 
 
-def maintainer_approval(
+@dataclass(frozen=True)
+class MaintainerDecision:
+    approved_at: str | None = None
+    changes_requested_at: str | None = None
+    incomplete: bool = False
+
+    @property
+    def approved(self) -> bool:
+        return self.approved_at is not None
+
+
+def maintainer_decision(
     pr: dict[str, Any], *, maintainers: set[str], reviewer: str, require_manual: bool = False,
-) -> tuple[bool, str | None]:
+) -> MaintainerDecision:
     """One admin can approve, but another admin's active objection takes precedence."""
     author = ((pr.get("author") or {}).get("login") or "").lower()
     head_sha = (pr.get("headRefOid") or "").lower()
     base_ref = pr.get("baseRefName") or ""
     reviews = (pr.get("reviews") or {}).get("nodes") or []
     if not author or not head_sha or "reviews" in detect_pr_truncation(pr):
-        return False, None
+        return MaintainerDecision(incomplete=True)
     # Keep enforcing the hand-off even after the automation posts its final pass.
     escalation = parse_review_marker(
         reviews, head_sha=head_sha, base_ref=base_ref, reviewer=reviewer, escalation_only=True,
     )
-    latest: dict[str, tuple[datetime, str, str]] = {}
+    latest: dict[tuple[str, bool], tuple[datetime, str, str]] = {}
+    priority = {"APPROVED": 0, "DISMISSED": 1, "CHANGES_REQUESTED": 2}
     for review in reviews:
         state = str(review.get("state") or "").upper()
         if state not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
@@ -637,27 +649,31 @@ def maintainer_approval(
             continue
         if ((review.get("commit") or {}).get("oid") or "").lower() != head_sha:
             continue
-        if state == "APPROVED" and (require_manual or escalation) and parse_review_marker(
+        # A shared login's automated pass must never override a personal objection.
+        auto_pass = state in ("APPROVED", "DISMISSED") and parse_review_marker(
             [review], head_sha=head_sha, base_ref=base_ref, reviewer=reviewer,
-        ):
+        ) is not None
+        if auto_pass and (require_manual or escalation):
             continue
         submitted_at = str(review.get("submittedAt") or "")
         timestamp = parse_iso8601(submitted_at)
         if timestamp is None:
-            return False, None
-        previous = latest.get(login)
-        if previous is None or timestamp > previous[0] or (timestamp == previous[0] and state != "APPROVED"):
-            latest[login] = timestamp, state, submitted_at
-    if any(state == "CHANGES_REQUESTED" for _, state, _ in latest.values()):
-        return False, None
+            return MaintainerDecision(incomplete=True)
+        key = login, auto_pass
+        previous = latest.get(key)
+        if previous is None or (timestamp, priority[state]) > (previous[0], priority[previous[1]]):
+            latest[key] = timestamp, state, submitted_at
+    objection = max((entry for entry in latest.values() if entry[1] == "CHANGES_REQUESTED"), default=None)
+    if objection:
+        return MaintainerDecision(changes_requested_at=objection[2])
     approval = max((entry for entry in latest.values() if entry[1] == "APPROVED"), default=None)
     if approval is None:
-        return False, None
+        return MaintainerDecision()
     if escalation:
         since = parse_iso8601(escalation.submitted_at)
         if since is None or approval[0] <= since:
-            return False, None
-    return True, approval[2]
+            return MaintainerDecision()
+    return MaintainerDecision(approved_at=approval[2])
 
 
 def extract_changed_paths(file_entries: list[dict[str, Any]]) -> list[str]:
@@ -1156,7 +1172,7 @@ def compute_merge_eligibility(
     unresolved_threads: int,
     checks: dict[str, Any],
     marker: ReviewMarker | None,
-    maintainer_approved_on_head: bool,
+    decision: MaintainerDecision,
     requires_decision: bool,
     reviews: list[dict[str, Any]] | None = None,
     head_sha: str = "",
@@ -1196,11 +1212,15 @@ def compute_merge_eligibility(
             pending = checks["pending_required"] + checks["pending_other"]
             blockers.append("pending checks: " + ", ".join(pending))
 
+    if decision.incomplete:
+        blockers.append("incomplete maintainer review data")
+    if decision.changes_requested_at:
+        blockers.append("active maintainer CHANGES_REQUESTED on current head")
     if marker is None:
         blockers.append("missing valid xdial-review marker on current head")
     elif marker.verdict != "pass":
         blockers.append(f"review verdict is {marker.verdict}")
-    elif requires_decision and not maintainer_approved_on_head:
+    elif requires_decision and not decision.approved:
         blockers.append("escalated PR lacks maintainer APPROVED review on current head")
 
     # Narrow fork-CodeQL exception:
@@ -1220,7 +1240,7 @@ def compute_merge_eligibility(
                 and not checks["codeql_failed"]
                 and not checks["codeql_pending"]
             ):
-                if maintainer_approved_on_head:
+                if decision.approved:
                     rule_blockers = verify_admin_fork_codeql_rules(
                         branch_rules=branch_rules,
                         classic_branch_protection=classic_branch_protection,
@@ -1400,9 +1420,11 @@ def evaluate_pr(
         reviews, head_sha=head_sha, base_ref=base_ref, reviewer=reviewer, escalation_only=True,
     )
     requires_decision = bool(escalation or (marker and marker.kind == "product"))
-    maintainer_approved, maintainer_approved_at = maintainer_approval(
+    decision = maintainer_decision(
         pr, maintainers=maintainers, reviewer=reviewer, require_manual=requires_decision,
     )
+    maintainer_approved = decision.approved
+    maintainer_approved_at = decision.approved_at
     checks = summarize_checks(pr)
     bots = summarize_bot_reviews(pr, head_sha)
     blocking_action_required = action_required_runs if checks["missing_required"] else []
@@ -1435,7 +1457,7 @@ def evaluate_pr(
         unresolved_threads=unresolved_threads,
         checks=checks,
         marker=marker,
-        maintainer_approved_on_head=maintainer_approved,
+        decision=decision,
         requires_decision=requires_decision,
         reviews=reviews,
         head_sha=head_sha,
@@ -1459,6 +1481,8 @@ def evaluate_pr(
         and author.lower() not in trusted_lower
         and marker is None
         and not maintainer_approved
+        and not decision.changes_requested_at
+        and not decision.incomplete
     )
 
     if is_draft:
@@ -1481,6 +1505,15 @@ def evaluate_pr(
             f"non-org external fork PR ({author}, association={author_association or 'NONE'}); "
             f"internal-only repository policy={policy}"
         )
+    elif decision.incomplete and marker is None:
+        action = "blocked_merge_gate"
+        needs_agent = True
+        reason = "incomplete maintainer review data"
+    elif decision.changes_requested_at:
+        action = "waiting_author"
+        needs_agent = False
+        reason = "maintainer requested changes on current head; waiting for author update"
+        anchor_time = parse_iso8601(decision.changes_requested_at) or anchor_time
     elif blocking_action_required:
         if fork_ci_safe:
             action = "needs_ci_approval"
@@ -2234,12 +2267,13 @@ def cmd_post_review(args: argparse.Namespace) -> int:
             (pr.get("reviews") or {}).get("nodes") or [], head_sha=live_sha,
             base_ref=base_ref, reviewer=reviewer, escalation_only=True,
         )
-        if kind == "product" or escalation:
-            approved, _ = maintainer_approval(
-                pr, maintainers=fetch_maintainers(args.repo), reviewer=reviewer, require_manual=True,
-            )
-            if not approved:
-                raise CommandError("missing explicit repository admin approval on current head")
+        decision = maintainer_decision(
+            pr, maintainers=fetch_maintainers(args.repo), reviewer=reviewer, require_manual=True,
+        )
+        if decision.incomplete or decision.changes_requested_at:
+            raise CommandError("incomplete maintainer data or active CHANGES_REQUESTED on current head")
+        if (kind == "product" or escalation) and not decision.approved:
+            raise CommandError("missing explicit repository admin approval on current head")
 
     final_body = build_review_body_with_marker(
         raw_body,
@@ -2379,8 +2413,8 @@ def cmd_handle_external(args: argparse.Namespace) -> int:
     base_ref = str(pr.get("baseRefName") or "")
     reviews = (pr.get("reviews") or {}).get("nodes") or []
     marker = parse_review_marker(reviews, head_sha=live_sha, base_ref=base_ref, reviewer=reviewer)
-    maintainer_approved, _ = maintainer_approval(pr, maintainers=fetch_maintainers(args.repo), reviewer=reviewer)
-    if marker is not None or maintainer_approved:
+    decision = maintainer_decision(pr, maintainers=fetch_maintainers(args.repo), reviewer=reviewer)
+    if marker is not None or decision.approved or decision.changes_requested_at or decision.incomplete:
         raise CommandError(f"PR #{args.pr_number} already has reviewer activity on current head; refusing")
 
     current_labels = {
@@ -2503,11 +2537,11 @@ def cmd_approve_fork_ci(args: argparse.Namespace) -> int:
         files_truncated=files_truncated,
     )
     if not safe and args.force_maintainer_approved:
-        approved, _ = maintainer_approval(
+        decision = maintainer_decision(
             pr, maintainers=fetch_maintainers(args.repo),
             reviewer=configured_reviewer(config, args.reviewer), require_manual=True,
         )
-        if not approved:
+        if not decision.approved:
             raise CommandError("sensitive CI requires explicit repository admin approval on current head")
     if not safe and not args.force_maintainer_approved:
         raise CommandError(
