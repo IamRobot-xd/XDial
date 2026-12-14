@@ -3833,7 +3833,8 @@ extension AppState {
         return Array(ids.prefix(ScenarioSwitchCatalog.maxEntries))
     }
 
-    private func scenarioCatalogInput(for scenarioID: String, in base: Profile) -> ScenarioCatalogInput? {
+    /// 为目录生成某个场景的输入（测试经它走生产路径）。
+    func scenarioCatalogInput(for scenarioID: String, in base: Profile) -> ScenarioCatalogInput? {
         guard let scenario = base.scenarios.first(where: { $0.id == scenarioID }),
               configurationIssues(for: scenario).isEmpty else { return nil }
         var candidate = base

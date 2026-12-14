@@ -3247,6 +3247,20 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         let parameters: [String: String]
     }
 
+    #if os(iOS)
+    /// 把完整配置收窄成场景冷启动的准备配置（见 Profile.coldStartPreparationProfile）。解不开时返回 nil，
+    /// 调用方不能退回完整配置。
+    nonisolated static func coldStartPreparationProfileJSON(_ profileJSON: String, scenarioID: String) -> String? {
+        guard let data = profileJSON.data(using: .utf8),
+              let profile = try? JSONDecoder().decode(Profile.self, from: data),
+              let scoped = profile.coldStartPreparationProfile(
+                  for: scenarioID.isEmpty ? profile.activeScenarioID : scenarioID
+              ),
+              let encoded = try? JSONEncoder().encode(scoped) else { return nil }
+        return String(data: encoded, encoding: .utf8)
+    }
+    #endif
+
     /// 生成启动配置。iOS 另外取回线路运行身份，连接中的场景切换据此借用已连上的线路。
     nonisolated static func generateStartSession(
         profileJSON: String,
@@ -3269,8 +3283,13 @@ final class TunnelManager: ObservableObject, TunnelManaging {
             : LibboxGenerateNESessionResult(profileJSON, server, basePath)!
         if !result.message.isEmpty {
             if result.retryable && (!cachedOnly || deferCacheMiss) {
+                // 准备配置随启动包存进共享钥匙串：只留这个场景冷启动要用的线路和订阅的连接信息。
+                guard let preparationProfile = coldStartPreparationProfileJSON(profileJSON, scenarioID: scenarioID) else {
+                    return .failure(NSError(domain: "XDial", code: -5,
+                        userInfo: [NSLocalizedDescriptionKey: "连接配置无效"]))
+                }
                 return .success(StartSession(configJSON: "{}", parameters: [
-                    "preparation_profile": profileJSON,
+                    "preparation_profile": preparationProfile,
                     ScenarioStartParameter.scenarioID: scenarioID,
                     ScenarioStartParameter.scenarioName: scenarioName,
                 ]))
@@ -3661,6 +3680,32 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         return session
     }
 
+    /// 目录里一个场景的启动包（也是系统冷启动用的主启动包）；生成不出时为 nil。
+    /// 缺资源时启动包只带收窄后的准备配置（见 generateStartSession）。
+    nonisolated static func catalogEnvelope(
+        for input: ScenarioCatalogInput,
+        basePath: String,
+        preparingUncached: Bool,
+        deferCacheMiss: Bool
+    ) -> OnDemandStartEnvelope? {
+        guard let session = catalogStartSession(
+            for: input, basePath: basePath, preparingUncached: preparingUncached, deferCacheMiss: deferCacheMiss
+        ) else { return nil }
+        var parameters = session.parameters
+        parameters["acceptance_plan"] = input.acceptancePlanJSON
+        parameters["allow_insecure"] = input.allowInsecure ? "true" : "false"
+        if let anyConnect = input.anyConnect {
+            parameters["server"] = anyConnect.server
+            parameters["username"] = anyConnect.username
+            parameters["password"] = anyConnect.password
+        }
+        return OnDemandStartEnvelope(
+            transport: input.anyConnect == nil ? "standalone" : "anyconnect",
+            parameters: parameters,
+            configJSON: session.configJSON
+        )
+    }
+
     private func buildScenarioCatalog(
         inputs: [ScenarioCatalogInput],
         policy: ScenarioAutoPolicy,
@@ -3685,26 +3730,13 @@ final class TunnelManager: ObservableObject, TunnelManaging {
                             appLog("scenario catalog: build cancelled")
                             break
                         }
-                        guard let session = Self.catalogStartSession(
+                        guard let envelope = Self.catalogEnvelope(
                             for: input, basePath: basePath, preparingUncached: preparingUncached,
                             deferCacheMiss: deferCacheMiss
                         ) else {
                             appLog("scenario catalog: skipped \(input.scenarioID), session unavailable")
                             continue
                         }
-                        var parameters = session.parameters
-                        parameters["acceptance_plan"] = input.acceptancePlanJSON
-                        parameters["allow_insecure"] = input.allowInsecure ? "true" : "false"
-                        if let anyConnect = input.anyConnect {
-                            parameters["server"] = anyConnect.server
-                            parameters["username"] = anyConnect.username
-                            parameters["password"] = anyConnect.password
-                        }
-                        let envelope = OnDemandStartEnvelope(
-                            transport: input.anyConnect == nil ? "standalone" : "anyconnect",
-                            parameters: parameters,
-                            configJSON: session.configJSON
-                        )
                         result.include(envelope, scenarioID: input.scenarioID, heldScenarioID: heldScenarioID)
                     }
                     continuation.resume(returning: result)
