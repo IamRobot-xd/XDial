@@ -3606,6 +3606,35 @@ final class TunnelManager: ObservableObject, TunnelManaging {
             }
             entries[scenarioID] = data
         }
+
+        struct Admission: Equatable {
+            let entries: [String: Data]
+            let deferredStarts: [String: Data]
+            /// 被凭据规则拦下、这次不写入的场景数。
+            let withheld: Int
+            /// 有场景缺资源这次没生成现成条目、之后可能成功，待命刷新不能记为已备齐。
+            let retryLater: Bool
+        }
+
+        /// 只靠系统设置启动包待命时按凭据规则筛掉不能写入的条目（credentials 为 nil 时原样写入）。
+        /// 被拦下的场景要等用户在 App 里连接后才补得上，重试也没用，不算「下次再补」：
+        /// 包括缺规则缓存、先放进仅供冷启动条目的场景。其余没生成现成条目的场景
+        /// （缺缓存延后准备、当前场景待准备、生成失败）仍要下次再试。
+        func admitted(by credentials: SystemSettingsCatalogCredentials?, inputCount: Int) -> Admission {
+            guard let credentials else {
+                return Admission(entries: entries, deferredStarts: deferredStarts, withheld: 0,
+                                 retryLater: entries.count != inputCount)
+            }
+            let ready = entries.filter { credentials.admits(entry: $0.value, scenarioID: $0.key) }
+            let deferred = deferredStarts.filter { credentials.admits(entry: $0.value, scenarioID: $0.key) }
+            let withheldDeferred = deferredStarts.count - deferred.count
+            return Admission(
+                entries: ready,
+                deferredStarts: deferred,
+                withheld: entries.count - ready.count + withheldDeferred,
+                retryLater: entries.count + withheldDeferred != inputCount
+            )
+        }
     }
 
     /// 目录条目要能在隧道里直接切换，只收现成的配置：先只用已缓存的资源生成；preparingUncached 时
@@ -3684,25 +3713,23 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         } onCancel: {
             cancellation.cancel()
         }
-        var entries = generated.entries
-        var deferredStarts = generated.deferredStarts
+        // 写进共享钥匙串之前核对账号：其他场景没验证过的账号不写（见 ScenarioCatalogGeneration.admitted）。
+        let admission = generated.admitted(by: settingsCredentials, inputCount: inputs.count)
+        let entries = admission.entries
+        let deferredStarts = admission.deferredStarts
         // 缺少任一输入对应的启动包时，待命刷新不能把整个目录记为已备齐。
-        var build = ScenarioCatalogBuild(retryLater: entries.count != inputs.count)
+        var build = ScenarioCatalogBuild(retryLater: admission.retryLater)
         guard let policy = scenarioCatalogBuildState.policyForCompletion(buildID, cancelled: Task.isCancelled),
               heldScenarioID == nil || holdsSystemStartPackage || holdsSystemSettingsStartPackage,
-              !entries.isEmpty || generated.startupEnvelope != nil else { return build }
-        // 写进共享钥匙串之前核对账号：当前场景的账号变了就整份不写，其他场景没验证过的账号不写。
-        // 被拦下的条目等 App 连接后再补，不算「缺资源下次再补」。
-        if let settingsCredentials {
-            if let startup = generated.startupEnvelope, !settingsCredentials.admitsHeldScenario(startup) {
-                build.settingsAccountChanged = true
-                return build
-            }
-            let before = entries.count + deferredStarts.count
-            entries = entries.filter { settingsCredentials.admits(entry: $0.value, scenarioID: $0.key) }
-            deferredStarts = deferredStarts.filter { settingsCredentials.admits(entry: $0.value, scenarioID: $0.key) }
-            let withheld = before - entries.count - deferredStarts.count
-            if withheld > 0 { appLog("scenario catalog: withheld \(withheld) unverified AnyConnect scenario(s)") }
+              !generated.entries.isEmpty || generated.startupEnvelope != nil else { return build }
+        // 当前场景的账号变了：整份不写，撤销启动包。
+        if let settingsCredentials, let startup = generated.startupEnvelope,
+           !settingsCredentials.admitsHeldScenario(startup) {
+            build.settingsAccountChanged = true
+            return build
+        }
+        if admission.withheld > 0 {
+            appLog("scenario catalog: withheld \(admission.withheld) unverified AnyConnect scenario(s)")
         }
         var merged = entries
         if keepingOthers, case .available(let existing) = ScenarioSwitchCatalogStore.load() {

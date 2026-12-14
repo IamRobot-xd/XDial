@@ -351,6 +351,8 @@ private final class RuntimeSpyManager: TunnelManaging {
     private(set) var heldPreparationModes: [Bool] = []
     private(set) var heldDeferralModes: [Bool] = []
     var needsUncachedResources = false
+    /// 设置后待命刷新直接返回这个结果（例如按 ScenarioCatalogGeneration.admitted 算出的 !retryLater）。
+    var heldRefreshResult: Bool?
     var repeatConnectedWhileStopping = false
     var hasPendingAppUpdateRecovery = false
     var onRefreshProfileStatus: (() -> Void)?
@@ -444,6 +446,7 @@ private final class RuntimeSpyManager: TunnelManaging {
         heldCatalogIDs.append(inputs.map(\.scenarioID))
         heldPreparationModes.append(preparingUncached)
         heldDeferralModes.append(deferCacheMiss)
+        if let heldRefreshResult { return heldRefreshResult }
         return !needsUncachedResources || preparingUncached
     }
 
@@ -2053,6 +2056,51 @@ final class AppStateTests: XCTestCase {
         await waitUntil { !manager.heldCatalogIDs.isEmpty }
 
         XCTAssertEqual(manager.heldCatalogIDs.first?.first, "test-scenario")
+    }
+
+    /// Greptile #142：只保留系统设置启动包、其他场景改了账号又缺缓存被拦下时，刷新算作已备齐，
+    /// 回到前台反复刷新不再重编；合法缺缓存时仍然每次重试。
+    func testSettingsStandbyRefreshIsNotRepeatedOnceWithheldScenariosAreSettled() async throws {
+        let stored = OnDemandStartEnvelope(
+            transport: "anyconnect",
+            parameters: ["server": "gateway.example.com", "username": "tester", "password": "secret", "scenario_id": "test-scenario"],
+            configJSON: "{\"route\":{}}"
+        )
+        func uncachedOffice(password: String) -> OnDemandStartEnvelope {
+            OnDemandStartEnvelope(
+                transport: "anyconnect",
+                parameters: ["server": "office.example.com", "username": "staff", "password": password,
+                             "scenario_id": "office", "preparation_profile": "{}"],
+                configJSON: "{}"
+            )
+        }
+        let existing = ["office": try JSONEncoder().encode(OnDemandStartEnvelope(
+            transport: "anyconnect",
+            parameters: ["server": "office.example.com", "username": "staff", "password": "old", "scenario_id": "office"],
+            configJSON: "{\"route\":{}}"
+        ))]
+        let credentials = SystemSettingsCatalogCredentials(stored: stored, existingEntries: existing)
+
+        for (password, expectedRefreshes) in [("new", 1), ("old", 3)] {
+            var generation = TunnelManager.ScenarioCatalogGeneration()
+            generation.include(stored, scenarioID: "test-scenario", heldScenarioID: "test-scenario")
+            generation.include(uncachedOffice(password: password), scenarioID: "office", heldScenarioID: "test-scenario")
+
+            let engine = RuntimeSpyEngine()
+            let manager = RuntimeSpyManager(engine: engine)
+            let app = AppState(engine: engine, tunnelManager: manager, persistence: makePersistence())
+            app.currentWiFiSSID = { nil }
+            app.scenarioAutoPolicyProvider = { ScenarioAutoPolicy.make(profile: $0, enabled: false, regionScenarios: [:]) }
+            app.profile = configuredProfile()
+            manager.holdsSystemSettingsStartPackage = true
+            manager.heldRefreshResult = !generation.admitted(by: credentials, inputCount: 2).retryLater
+
+            for _ in 0..<3 {
+                app.refreshOnDemandStandby()
+                try? await Task.sleep(for: .milliseconds(1_000))
+            }
+            XCTAssertEqual(manager.heldCatalogIDs.count, expectedRefreshes, "office password \(password)")
+        }
     }
 
     private static let officeTurnsVPNOff = WiFiVPNPolicy(
