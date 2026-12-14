@@ -2536,11 +2536,12 @@ def cmd_approve_fork_ci(args: argparse.Namespace) -> int:
         trusted_fork_authors=trusted_fork_authors,
         files_truncated=files_truncated,
     )
+    maintainers: set[str] = set()
+    reviewer = ""
     if not safe and args.force_maintainer_approved:
-        decision = maintainer_decision(
-            pr, maintainers=fetch_maintainers(args.repo),
-            reviewer=configured_reviewer(config, args.reviewer), require_manual=True,
-        )
+        maintainers = fetch_maintainers(args.repo)
+        reviewer = configured_reviewer(config, args.reviewer)
+        decision = maintainer_decision(pr, maintainers=maintainers, reviewer=reviewer, require_manual=True)
         if not decision.approved:
             raise CommandError("sensitive CI requires explicit repository admin approval on current head")
     if not safe and not args.force_maintainer_approved:
@@ -2557,6 +2558,15 @@ def cmd_approve_fork_ci(args: argparse.Namespace) -> int:
         )
     if str(pr_recheck.get("state") or "").upper() != "OPEN" or pr_recheck.get("isDraft"):
         raise CommandError(f"PR #{args.pr_number} became closed or draft during validation; refusing CI approval")
+    if not safe and args.force_maintainer_approved:
+        # Approval may be revoked (or an objection filed) after the first read; judge the fresh snapshot.
+        recheck_decision = maintainer_decision(
+            pr_recheck, maintainers=maintainers, reviewer=reviewer, require_manual=True,
+        )
+        if not recheck_decision.approved:
+            raise CommandError(
+                f"PR #{args.pr_number} lost repository admin approval during validation; refusing CI approval"
+            )
 
     runs = [
         r

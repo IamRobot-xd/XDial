@@ -1457,6 +1457,45 @@ class CommitBoundSecurityTests(TestCase):
         self.assertIn("head changed during validation", str(ctx.exception))
         mock_runs.assert_not_called()
 
+    def test_cmd_approve_fork_ci_rechecks_admin_approval_after_revocation(self):
+        sensitive = ["core/config/generator.go"]
+        approved = _make_pr(
+            number=89, author="alice", author_association="NONE", head_sha=SHA_A,
+            reviews=[_review(author="admin1", state="APPROVED", submitted_at="2026-12-01T11:30:00Z")],
+        )
+        revoked = _make_pr(
+            number=89, author="alice", author_association="NONE", head_sha=SHA_A,
+            reviews=[
+                _review(author="admin1", state="APPROVED", submitted_at="2026-12-01T11:30:00Z"),
+                _review(author="admin1", state="CHANGES_REQUESTED", submitted_at="2026-12-01T11:40:00Z"),
+            ],
+        )
+        args = argparse.Namespace(
+            repo="xindong/XDial", config=None, pr_number=89, head_sha=SHA_A,
+            force_maintainer_approved=True, dry_run=False, reviewer="review-bot",
+        )
+
+        def run(second_pr):
+            with (
+                mock.patch.object(scan, "load_local_config", return_value={}),
+                mock.patch.object(scan, "fetch_single_pr", side_effect=[approved, second_pr]),
+                mock.patch.object(scan, "fetch_maintainers", return_value={"admin1"}),
+                mock.patch.object(scan, "fetch_commit_changed_files", return_value=(sensitive, False)),
+                mock.patch.object(scan, "classify_fork_ci_safety", return_value=(False, ["sensitive"])),
+                mock.patch.object(scan, "fetch_action_required_runs", return_value={SHA_A: [
+                    {"id": 5, "name": "CI", "head_sha": SHA_A},
+                ]}) as mock_runs,
+                mock.patch.object(scan, "run_gh") as gh,
+            ):
+                return scan.cmd_approve_fork_ci(args), mock_runs, gh
+
+        with self.assertRaisesRegex(scan.CommandError, "lost repository admin approval"):
+            run(revoked)
+        # Control: approval still standing -> the workflow run is approved.
+        code, _, gh = run(approved)
+        self.assertEqual(code, 0)
+        gh.assert_called_once()
+
 
 class UpgradedWorkflowContractTests(TestCase):
     def test_author_display_resolves_local_aliases_and_org_membership(self):
