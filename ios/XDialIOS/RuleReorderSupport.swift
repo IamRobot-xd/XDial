@@ -39,6 +39,37 @@ enum RuleReorderSupport {
         items = reordered
         return true
     }
+
+    /// Removes `ruleSetID` (along with any grouped or partially-selected
+    /// condition IDs) from `scenario.bindings` and `scenario.matchOrder`,
+    /// preserving the relative order of all remaining entries. Clears
+    /// `matchOrder` when only system connectivity-test IDs remain.
+    @discardableResult
+    static func removeBinding(
+        ruleSetID: String,
+        from scenario: inout Scenario,
+        ruleSets: [RuleSet]
+    ) -> Bool {
+        var removedOrderIDs: Set<String> = [ruleSetID]
+        if let ruleSet = ruleSets.first(where: { $0.id == ruleSetID }) {
+            removedOrderIDs.formUnion(ruleSet.matchingResources.map(\.id))
+        }
+        for binding in scenario.bindings where binding.ruleSetID == ruleSetID {
+            removedOrderIDs.formUnion(binding.conditionIDs)
+        }
+
+        let beforeBindingsCount = scenario.bindings.count
+        let beforeMatchOrder = scenario.matchOrder
+        scenario.bindings.removeAll { $0.ruleSetID == ruleSetID }
+        if !scenario.matchOrder.isEmpty {
+            scenario.matchOrder.removeAll { removedOrderIDs.contains($0) }
+            if scenario.matchOrder.allSatisfy(RuleSet.isConnectivityTestRuleID) {
+                scenario.matchOrder = []
+            }
+        }
+        return scenario.bindings.count != beforeBindingsCount
+            || scenario.matchOrder != beforeMatchOrder
+    }
 }
 
 extension AppState {
@@ -83,6 +114,57 @@ extension AppState {
               let index = profile.scenarios.firstIndex(where: { $0.id == scenarioID }),
               !profile.scenarios[index].matchOrder.isEmpty else { return }
         profile.scenarios[index].matchOrder = []
+        save()
+    }
+
+    func removeScenarioBinding(scenarioID: String, ruleSetID: String) {
+        guard canMutateConfiguration,
+              !RuleSet.isConnectivityTestRuleID(ruleSetID),
+              let index = profile.scenarios.firstIndex(where: { $0.id == scenarioID }) else { return }
+        let ruleSets = profile.ruleSets
+        guard RuleReorderSupport.removeBinding(
+            ruleSetID: ruleSetID,
+            from: &profile.scenarios[index],
+            ruleSets: ruleSets
+        ) else { return }
+        save()
+    }
+
+    func setScenarioBindingTarget(
+        scenarioID: String,
+        ruleSetID: String,
+        targetID: String
+    ) {
+        guard canMutateConfiguration,
+              !RuleSet.isConnectivityTestRuleID(ruleSetID),
+              let scenarioIndex = profile.scenarios.firstIndex(where: { $0.id == scenarioID }) else { return }
+        if targetID.isEmpty {
+            removeScenarioBinding(scenarioID: scenarioID, ruleSetID: ruleSetID)
+            return
+        }
+        if let bindingIndex = profile.scenarios[scenarioIndex].bindings.firstIndex(where: { $0.ruleSetID == ruleSetID }) {
+            profile.scenarios[scenarioIndex].bindings[bindingIndex].targetID = targetID
+        } else {
+            var binding = RuleBinding(ruleSetID: ruleSetID)
+            binding.targetID = targetID
+            profile.scenarios[scenarioIndex].bindings.append(binding)
+        }
+        save()
+    }
+
+    func deleteRuleSet(id ruleSetID: String) {
+        guard canMutateConfiguration,
+              !RuleSet.isConnectivityTestRuleID(ruleSetID),
+              profile.ruleSets.contains(where: { $0.id == ruleSetID }) else { return }
+        let ruleSets = profile.ruleSets
+        profile.ruleSets.removeAll { $0.id == ruleSetID }
+        for index in profile.scenarios.indices {
+            RuleReorderSupport.removeBinding(
+                ruleSetID: ruleSetID,
+                from: &profile.scenarios[index],
+                ruleSets: ruleSets
+            )
+        }
         save()
     }
 }

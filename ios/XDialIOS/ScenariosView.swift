@@ -482,29 +482,17 @@ struct ScenarioDetailView: View {
         Binding(
             get: { currentBindingTarget(ruleSetID: ruleSetID) },
             set: { selectedTargetID in
-                guard !app.hasActiveTunnel, !app.isBusy,
-                      let scenarioIndex else { return }
-                if let index = app.profile.scenarios[scenarioIndex].bindings.firstIndex(where: { $0.ruleSetID == ruleSetID }) {
-                    if selectedTargetID.isEmpty {
-                        app.profile.scenarios[scenarioIndex].bindings.remove(at: index)
-                    } else {
-                        app.profile.scenarios[scenarioIndex].bindings[index].targetID = selectedTargetID
-                    }
-                } else if !selectedTargetID.isEmpty {
-                    var binding = RuleBinding(ruleSetID: ruleSetID)
-                    binding.targetID = selectedTargetID
-                    app.profile.scenarios[scenarioIndex].bindings.append(binding)
-                }
-                app.save()
+                app.setScenarioBindingTarget(
+                    scenarioID: scenarioID,
+                    ruleSetID: ruleSetID,
+                    targetID: selectedTargetID
+                )
             }
         )
     }
 
     private func removeBinding(ruleSetID: String) {
-        guard !app.hasActiveTunnel, !app.isBusy,
-              let scenarioIndex else { return }
-        app.profile.scenarios[scenarioIndex].bindings.removeAll { $0.ruleSetID == ruleSetID }
-        app.save()
+        app.removeScenarioBinding(scenarioID: scenarioID, ruleSetID: ruleSetID)
     }
 
     private func currentBindingTarget(ruleSetID: String) -> String {

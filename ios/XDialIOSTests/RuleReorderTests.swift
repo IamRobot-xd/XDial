@@ -215,6 +215,176 @@ final class RuleReorderTests: XCTestCase {
         )
     }
 
+    func testRemoveScenarioBindingPrunesPreservedMatchOrderAndPassesPlanExpansion() throws {
+        let (app, _) = makeApp()
+        configureImportedProfile(on: app)
+
+        app.removeScenarioBinding(scenarioID: "imported", ruleSetID: "group")
+
+        let scenario = try XCTUnwrap(app.profile.scenarios.first { $0.id == "imported" })
+        XCTAssertEqual(
+            RuleReorderSupport.ordinaryBindings(for: scenario).map(\.ruleSetID),
+            ["r1", "r2"]
+        )
+        XCTAssertEqual(
+            scenario.matchOrder.filter { !RuleSet.isConnectivityTestRuleID($0) },
+            ["r1", "r2"]
+        )
+        try assertProfileExpandsForConnectionPlan(app.profile)
+    }
+
+    func testSetScenarioBindingTargetEmptyPrunesPreservedMatchOrderAndPassesPlanExpansion() throws {
+        let (app, _) = makeApp()
+        configureImportedProfile(on: app)
+
+        app.setScenarioBindingTarget(
+            scenarioID: "imported",
+            ruleSetID: "group",
+            targetID: ""
+        )
+
+        let scenario = try XCTUnwrap(app.profile.scenarios.first { $0.id == "imported" })
+        XCTAssertEqual(
+            RuleReorderSupport.ordinaryBindings(for: scenario).map(\.ruleSetID),
+            ["r1", "r2"]
+        )
+        XCTAssertEqual(
+            scenario.matchOrder.filter { !RuleSet.isConnectivityTestRuleID($0) },
+            ["r1", "r2"]
+        )
+        try assertProfileExpandsForConnectionPlan(app.profile)
+    }
+
+    func testDeleteRuleSetPrunesBindingsAndMatchOrderAcrossScenarios() throws {
+        let (app, _) = makeApp()
+        configureImportedProfile(on: app)
+        app.profile.scenarios.append(
+            Scenario(
+                id: "second",
+                name: "第二个场景",
+                bindings: [
+                    RuleBinding(ruleSetID: "group", lineID: "proxy", conditionIDs: ["c1"]),
+                    RuleBinding(ruleSetID: "r1", lineID: "direct"),
+                ],
+                defaultLineID: "direct",
+                matchOrder: ["c1", "r1"]
+            )
+        )
+        app.profile.ensureConnectivityTestConfiguration()
+
+        app.deleteRuleSet(id: "group")
+
+        XCTAssertFalse(app.profile.ruleSets.contains { $0.id == "group" })
+        let imported = try XCTUnwrap(app.profile.scenarios.first { $0.id == "imported" })
+        XCTAssertEqual(
+            imported.matchOrder.filter { !RuleSet.isConnectivityTestRuleID($0) },
+            ["r1", "r2"]
+        )
+        let second = try XCTUnwrap(app.profile.scenarios.first { $0.id == "second" })
+        XCTAssertEqual(
+            RuleReorderSupport.ordinaryBindings(for: second).map(\.ruleSetID),
+            ["r1"]
+        )
+        XCTAssertEqual(
+            second.matchOrder.filter { !RuleSet.isConnectivityTestRuleID($0) },
+            ["r1"]
+        )
+        try assertProfileExpandsForConnectionPlan(app.profile)
+    }
+
+    func testRemovingLastOrdinaryBindingClearsConnectivityOnlyMatchOrder() throws {
+        let (app, _) = makeApp()
+        configureImportedProfile(on: app)
+
+        app.removeScenarioBinding(scenarioID: "imported", ruleSetID: "group")
+        app.removeScenarioBinding(scenarioID: "imported", ruleSetID: "r1")
+        app.removeScenarioBinding(scenarioID: "imported", ruleSetID: "r2")
+
+        let scenario = try XCTUnwrap(app.profile.scenarios.first { $0.id == "imported" })
+        XCTAssertTrue(RuleReorderSupport.ordinaryBindings(for: scenario).isEmpty)
+        XCTAssertTrue(scenario.matchOrder.isEmpty)
+        try assertProfileExpandsForConnectionPlan(app.profile)
+
+        app.setScenarioBindingTarget(scenarioID: "imported", ruleSetID: "r1", targetID: "port:direct")
+        app.setScenarioBindingTarget(scenarioID: "imported", ruleSetID: "r2", targetID: "port:proxy")
+        app.moveScenarioOrdinaryBindings(
+            scenarioID: "imported",
+            fromOffsets: IndexSet(integer: 1),
+            toOffset: 0
+        )
+        XCTAssertEqual(
+            RuleReorderSupport.ordinaryBindings(for: app.profile.scenarios[0]).map(\.ruleSetID),
+            ["r2", "r1"]
+        )
+    }
+
+    func testRemovingLockedConnectivityRuleOrWhileTunnelActiveIsBlocked() {
+        let persistence = AppPersistenceContext.testing(identifier: "rule-remove-" + UUID().uuidString)
+        XCTAssertTrue(persistence.clearForTesting())
+        addTeardownBlock { XCTAssertTrue(persistence.clearForTesting()) }
+        let engine = FakeTunnelEngine()
+        let app = AppState(
+            engine: engine,
+            tunnelManager: nil,
+            persistence: persistence
+        )
+        configureImportedProfile(on: app)
+
+        app.removeScenarioBinding(scenarioID: "imported", ruleSetID: RuleSet.connectivityDirectID)
+        app.deleteRuleSet(id: RuleSet.connectivityDirectID)
+        XCTAssertTrue(app.profile.ruleSets.contains { $0.id == RuleSet.connectivityDirectID })
+        XCTAssertTrue(app.profile.scenarios[0].bindings.contains { $0.ruleSetID == RuleSet.connectivityDirectID })
+
+        engine.start(profileJSON: "{}")
+        app.removeScenarioBinding(scenarioID: "imported", ruleSetID: "group")
+        app.setScenarioBindingTarget(scenarioID: "imported", ruleSetID: "r1", targetID: "")
+        app.deleteRuleSet(id: "r2")
+
+        XCTAssertEqual(
+            RuleReorderSupport.ordinaryBindings(for: app.profile.scenarios[0]).map(\.ruleSetID),
+            ["group", "r1", "r2"]
+        )
+        XCTAssertTrue(app.profile.ruleSets.contains { $0.id == "r2" })
+    }
+
+    private func configureImportedProfile(on app: AppState) {
+        var proxy = Line(id: "proxy", name: "Proxy", type: "trojan", enabled: true)
+        proxy.trojanServer = "proxy.example.test"
+        proxy.trojanPort = 443
+        proxy.trojanPassword = "secret"
+        app.profile.lines = [
+            Line(id: "direct", name: "直连", type: "direct", enabled: true, verified: true),
+            proxy,
+        ]
+        let c1 = RuleSet(id: "c1", name: "C1", type: "manual", domains: ["one.example.test"])
+        let c2 = RuleSet(id: "c2", name: "C2", type: "manual", domains: ["two.example.test"])
+        app.profile.ruleSets = [
+            RuleSet(id: "group", name: "分组规则", type: "group", conditions: [c1, c2]),
+            RuleSet(id: "r1", name: "规则1", type: "manual", domains: ["r1.example.test"]),
+            RuleSet(id: "r2", name: "规则2", type: "manual", domains: ["r2.example.test"]),
+        ]
+        app.profile.scenarios = [
+            Scenario(
+                id: "imported",
+                name: "导入场景",
+                bindings: [
+                    RuleBinding(ruleSetID: "group", lineID: "proxy"),
+                    RuleBinding(ruleSetID: "r1", lineID: "direct"),
+                    RuleBinding(ruleSetID: "r2", lineID: "proxy"),
+                ],
+                defaultLineID: "direct",
+                matchOrder: ["c1", "r1", "c2", "r2"]
+            ),
+        ]
+        app.profile.activeScenarioID = "imported"
+        app.profile.ensureConnectivityTestConfiguration()
+    }
+
+    private func assertProfileExpandsForConnectionPlan(_ profile: Profile) throws {
+        let json = String(decoding: try CloudConfiguration.encode(profile), as: UTF8.self)
+        _ = try TunnelAcceptancePlan.make(profile: profile, profileJSON: json, anyConnect: nil)
+    }
+
     private func makeApp() -> (AppState, AppPersistenceContext) {
         let persistence = AppPersistenceContext.testing(identifier: "rule-reorder-" + UUID().uuidString)
         XCTAssertTrue(persistence.clearForTesting())

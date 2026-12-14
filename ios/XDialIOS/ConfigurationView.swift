@@ -376,12 +376,7 @@ struct ConfigurationView: View {
     }
 
     private func deleteRule(_ ruleSet: RuleSet) {
-        guard !app.hasActiveTunnel, !app.isBusy else { return }
-        app.profile.ruleSets.removeAll { $0.id == ruleSet.id }
-        for index in app.profile.scenarios.indices {
-            app.profile.scenarios[index].bindings.removeAll { $0.ruleSetID == ruleSet.id }
-        }
-        app.save()
+        app.deleteRuleSet(id: ruleSet.id)
     }
 
     private func setRuleEnabled(_ id: String, enabled: Bool) {
@@ -1395,11 +1390,7 @@ private struct RuleEditorView: View {
         pendingSaveTask?.cancel()
         pendingSaveTask = nil
         let id = app.profile.ruleSets[index].id
-        app.profile.ruleSets.remove(at: index)
-        for scenarioIndex in app.profile.scenarios.indices {
-            app.profile.scenarios[scenarioIndex].bindings.removeAll { $0.ruleSetID == id }
-        }
-        app.save()
+        app.deleteRuleSet(id: id)
         dismiss()
     }
 }
