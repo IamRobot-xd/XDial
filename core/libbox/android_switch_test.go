@@ -32,12 +32,23 @@ func TestAndroidSwitchKeepsIngressAndDetachedCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = l.StartAndroidSession(androidSwitchProfile, config, `["192.0.2.53"]`); err != nil {
+	if err = l.StartAndroidSession(androidSwitchProfile, config, nil); err != nil {
 		t.Fatal(err)
 	}
 	defer l.Stop()
 	source := l.box
 	ingress := l.packetIngress
+	// A failed VPN lookup must leave the committed Direct session intact.
+	var lookupHost string
+	err = l.PrepareAndroidSwitch(androidVPNLookupProfile, `["fe80::5%1","192.0.2.53"]`, base, switchNetworkInterfaces, "test0", 1,
+		androidLookupFunc(func(host string, answer *AndroidServerAnswer) AndroidLookupCancel {
+			lookupHost = host
+			answer.Failure(false)
+			return nil
+		}))
+	if err == nil || lookupHost != "gateway.example.invalid" || l.box != source || l.packetIngress != ingress || l.preparedSwitch != nil {
+		t.Fatalf("failed candidate lookup: host=%q err=%v", lookupHost, err)
+	}
 	c, err := NewScenarioController(androidSwitchProfile, "{}", false)
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +58,7 @@ func TestAndroidSwitchKeepsIngressAndDetachedCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = l.PrepareAndroidSwitch(target, `["192.0.2.53"]`, base, switchNetworkInterfaces, "test0", 1); err != nil {
+	if err = l.PrepareAndroidSwitch(target, `["192.0.2.53"]`, base, switchNetworkInterfaces, "test0", 1, nil); err != nil {
 		t.Fatal(err)
 	}
 	// The wrapper releases/cancels its preparation lease on return. It must not
@@ -70,7 +81,7 @@ func TestAndroidSwitchKeepsIngressAndDetachedCandidate(t *testing.T) {
 	if l.packetIngress != ingress || opens != 1 || l.runtimeCtx.Err() != nil || l.packetIngress.generation().ctx.Err() != nil {
 		t.Fatal("source retirement killed candidate/ingress")
 	}
-	if err = l.PrepareAndroidSwitch(target, `["192.0.2.53"]`, base, switchNetworkInterfaces, "test0", 1); err != nil {
+	if err = l.PrepareAndroidSwitch(target, `["192.0.2.53"]`, base, switchNetworkInterfaces, "test0", 1, nil); err != nil {
 		t.Fatal(err)
 	}
 	l.CancelPreparation()

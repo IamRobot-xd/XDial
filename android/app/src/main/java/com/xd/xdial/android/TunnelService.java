@@ -47,6 +47,7 @@ public final class TunnelService extends VpnService {
  private long switchToken;
  private String sessionDNS="",sessionInterfaces="",sessionInterface="";
  private int sessionInterfaceIndex;
+ private VpnServerResolver sessionResolver;
  private final java.util.concurrent.atomic.AtomicLong switchRequests=new java.util.concurrent.atomic.AtomicLong();
  private final ScheduledExecutorService worker=Executors.newSingleThreadScheduledExecutor();
  private final ExecutorService probes=Executors.newSingleThreadExecutor();
@@ -401,7 +402,8 @@ public final class TunnelService extends VpnService {
    setUnderlyingNetworks(new Network[]{captured});core.setTunFD(tunnel.getFd());
    sessionDNS=systemDNS.toString();sessionInterfaces=snapshots.toString();sessionInterface=nic.getName();sessionInterfaceIndex=nic.getIndex();
    kind=HomeProblem.Kind.SESSION;stage="启动数据面";
-   StartupResult started=core.startAndroidSessionResult(profile,config,sessionDNS);
+   sessionResolver=new VpnServerResolver(captured);
+   StartupResult started=core.startAndroidSessionResult(profile,config,sessionResolver);
    if(!started.getMessage().isEmpty()){
     attemptFailed(epoch,HomeProblem.Kind.SESSION,started.getRetryable(),"启动数据面失败",started.getDetail());return;
    }
@@ -559,7 +561,7 @@ public final class TunnelService extends VpnService {
    }
    final long epoch=coreEpoch;switching=true;
    state="正在准备场景 · 原连接继续使用";logTunnelOwnership("switch-preparing");
-   core.prepareAndroidSwitch(profile,sessionDNS,getNoBackupFilesDir().getAbsolutePath(),sessionInterfaces,sessionInterface,sessionInterfaceIndex);
+   core.prepareAndroidSwitch(profile,sessionDNS,getNoBackupFilesDir().getAbsolutePath(),sessionInterfaces,sessionInterface,sessionInterfaceIndex,sessionResolver);
    awaitSwitch(request,epoch,revision,profile,SystemClock.elapsedRealtime()+30000);
   }catch(Exception failure){
    abortSwitch();
@@ -613,7 +615,7 @@ public final class TunnelService extends VpnService {
   connectedSince=0;
   if(coreReady&&!destroyed&&!stopRequested)showNotice(Notice.CONNECTING);
   trafficSource=null;
-  coreReady=false;abortSwitch();
+  coreReady=false;abortSwitch();sessionResolver=null;
   if(retireSwitch!=null){retireSwitch.cancel(false);retireSwitch=null;}
   if(statusRefresh!=null){statusRefresh.cancel(false);statusRefresh=null;}
   tailscaleStatus="";
