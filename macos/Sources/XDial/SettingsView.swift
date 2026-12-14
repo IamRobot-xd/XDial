@@ -213,6 +213,7 @@ private final class SettingsReorderDragCoordinator: ObservableObject {
 private struct SettingsReorderDropAreaModifier: ViewModifier {
     let draggedItem: SwiftUI.Binding<SettingsReorderItem?>
     let onDrop: () -> Void
+    let onCancel: () -> Void
 
     @StateObject private var coordinator = SettingsReorderDragCoordinator()
 
@@ -227,23 +228,23 @@ private struct SettingsReorderDropAreaModifier: ViewModifier {
             )
             .onChange(of: draggedItem.wrappedValue) { _, newValue in
                 coordinator.sync(draggedItem: newValue) {
-                    finalizeIfStillDragging()
+                    cancelIfStillDragging()
                 }
             }
             .onDisappear {
                 coordinator.cancel()
-                finalizeIfStillDragging()
+                cancelIfStillDragging()
             }
     }
 
-    private func finalizeIfStillDragging() {
+    private func cancelIfStillDragging() {
         guard draggedItem.wrappedValue != nil else { return }
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             draggedItem.wrappedValue = nil
         }
-        onDrop()
+        onCancel()
     }
 }
 
@@ -266,11 +267,13 @@ extension View {
 
     func settingsReorderDropArea(
         draggedItem: SwiftUI.Binding<SettingsReorderItem?>,
-        onDrop: @escaping () -> Void = {}
+        onDrop: @escaping () -> Void = {},
+        onCancel: @escaping () -> Void = {}
     ) -> some View {
         modifier(SettingsReorderDropAreaModifier(
             draggedItem: draggedItem,
-            onDrop: onDrop
+            onDrop: onDrop,
+            onCancel: onCancel
         ))
     }
 }

@@ -46,3 +46,27 @@ struct SettingsReorderDragWatchdog: Equatable, Sendable {
         return false
     }
 }
+
+/// Captures the pre-drag list order for a binding reorder gesture so that:
+/// - a successful drop persists once only when the final order actually changed;
+/// - a cancelled or out-of-bounds drag restores the original order without saving.
+struct SettingsReorderProvisionalOrder<Element: Equatable>: Equatable {
+    private(set) var snapshot: [Element]?
+
+    mutating func recordBeforeMove(current: [Element]) {
+        if snapshot == nil {
+            snapshot = current
+        }
+    }
+
+    mutating func commit(current: [Element]) -> Bool {
+        defer { snapshot = nil }
+        guard let snapshot else { return false }
+        return current != snapshot
+    }
+
+    mutating func cancel() -> [Element]? {
+        defer { snapshot = nil }
+        return snapshot
+    }
+}

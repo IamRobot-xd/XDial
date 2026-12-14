@@ -108,4 +108,36 @@ final class SettingsReorderDragWatchdogTests: XCTestCase {
             )
         )
     }
+
+    func testProvisionalOrderRestoresSnapshotOnCancelWithoutPersisting() {
+        var order = SettingsReorderProvisionalOrder<String>()
+        var bindings = ["corp", "foreign", "tailscale"]
+
+        order.recordBeforeMove(current: bindings)
+        bindings = ["tailscale", "corp", "foreign"]
+        // Subsequent moves within the same drag must preserve the initial snapshot.
+        order.recordBeforeMove(current: bindings)
+        bindings = ["corp", "tailscale", "foreign"]
+
+        let restored = order.cancel()
+        XCTAssertEqual(restored, ["corp", "foreign", "tailscale"])
+        XCTAssertNil(order.snapshot)
+        // A follow-up commit after cancel must not save.
+        XCTAssertFalse(order.commit(current: bindings))
+    }
+
+    func testProvisionalOrderCommitsOnlyWhenFinalOrderDiffersFromStart() {
+        var order = SettingsReorderProvisionalOrder<String>()
+        let initial = ["corp", "foreign", "tailscale"]
+
+        order.recordBeforeMove(current: initial)
+        // Dragging away and back to the original slot should not trigger a save.
+        XCTAssertFalse(order.commit(current: initial))
+        XCTAssertNil(order.snapshot)
+
+        order.recordBeforeMove(current: initial)
+        XCTAssertTrue(order.commit(current: ["tailscale", "corp", "foreign"]))
+        XCTAssertNil(order.snapshot)
+        XCTAssertFalse(order.commit(current: ["tailscale", "corp", "foreign"]))
+    }
 }
