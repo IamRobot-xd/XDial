@@ -1515,6 +1515,14 @@ func materializeNERuleSetsWithRefreshEvents(
 	return materializeNERuleSetsWithFetchForRule(profile, basePath, func(*config.RuleSet) neRuleSetFetcher { return fetch }, progress)
 }
 
+// ruleLabel names a rule set the way the user sees it.
+func ruleLabel(rule *config.RuleSet) string {
+	if name := strings.TrimSpace(rule.Name); name != "" {
+		return name
+	}
+	return rule.ID
+}
+
 func materializeNERuleSetsWithFetchForRule(profile *config.Profile, basePath string, fetchForRule func(*config.RuleSet) neRuleSetFetcher, progress connectionPreparationSink) ([]pendingNERuleSetRefresh, error) {
 	scenario := profile.ActiveScenario()
 	if scenario == nil {
@@ -1604,7 +1612,7 @@ func materializeNERuleSetsWithFetchForRule(profile *config.Profile, basePath str
 					taskID,
 					"rule-set-unavailable",
 				)
-				return nil, redactedFailure{fmt.Sprintf("rule set %q is unavailable and has no valid local copy", rule.ID), errNERuleCacheMiss}
+				return nil, redactedFailure{fmt.Sprintf("rule set %q is unavailable and has no valid local copy", ruleLabel(rule)), errNERuleCacheMiss}
 			}
 			var fetchErr error
 			content, matchKind, fetchErr = loadOrFetchNERuleSet(
@@ -1632,7 +1640,7 @@ func materializeNERuleSetsWithFetchForRule(profile *config.Profile, basePath str
 					taskID,
 					"rule-set-unavailable",
 				)
-				return nil, redactedFailure{fmt.Sprintf("rule set %q is unavailable and has no valid local copy", rule.ID), fetchErr}
+				return nil, redactedFailure{fmt.Sprintf("rule set %q is unavailable and has no valid local copy", ruleLabel(rule)), fetchErr}
 			}
 		}
 		if cachedErr != nil && len(content) == 0 {
@@ -1641,7 +1649,7 @@ func materializeNERuleSetsWithFetchForRule(profile *config.Profile, basePath str
 				taskID,
 				"rule-set-unavailable",
 			)
-			return nil, fmt.Errorf("rule set %q is unavailable and has no valid local copy", rule.ID)
+			return nil, fmt.Errorf("rule set %q is unavailable and has no valid local copy", ruleLabel(rule))
 		}
 		remaining -= int64(len(content))
 		rule.URL = "file://" + localPath

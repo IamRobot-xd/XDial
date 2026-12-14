@@ -69,6 +69,7 @@ public final class ServiceText {
    case "正在判断网络地区":return "Checking network region";
    case "网络地区未查到，保留场景":return "Network region unknown. Keeping the current scenario.";
    case "准备配置失败":return "Profile preparation failed";
+   case "规则下载失败":return "Rule download failed";
    case "Tailscale 账号设置（未接管流量）":return "Tailscale account setup (traffic is not routed)";
    case "启动数据面失败":return "Could not start traffic routing";
    case "配置下载未完成，原配置保留":return "Profile download did not finish. Your previous profile was kept.";

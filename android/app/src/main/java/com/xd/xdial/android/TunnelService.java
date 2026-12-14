@@ -12,6 +12,8 @@ import libbox.*;
 /** Android owns OS resources; the shared controller owns intent/epoch/retries. */
 public final class TunnelService extends VpnService {
  public static volatile String state="未连接", probeResult="", surveyResult="";
+ /** Sanitized cause of the latest failed attempt; cleared when another attempt starts. */
+ static volatile String failureDetail="";
  public static volatile HomeProblem homeProblem;
  public static volatile boolean active, settingUp;
  public static volatile long selectionRevision;
@@ -158,7 +160,7 @@ public final class TunnelService extends VpnService {
    noticeSession.begin();
    if(stopRequested){state="未连接";finish();return;}
    settingUp="tailscale-setup".equals(action);setupLine=settingUp?intent.getStringExtra("line"):"";tailscaleStatus="";setupMessage="";
-   synchronized(ProfileStore.class){active=true;}probeResult="";surveyResult="";lifecycle.requestConnection(true);state="等待可用网络";showNotice(Notice.WAITING);
+   synchronized(ProfileStore.class){active=true;}probeResult="";surveyResult="";failureDetail="";lifecycle.requestConnection(true);state="等待可用网络";showNotice(Notice.WAITING);
    if(profileImport!=null){importTimeout=()->{if(profileImport!=null){cancelPreparation();enqueue(()->{state="配置下载超时";finish();});}};mainHandler.postDelayed(importTimeout,35000);}
    surveyTick=worker.scheduleWithFixedDelay(this::surveyConnected,0,5,TimeUnit.SECONDS);
    acquireSystemNetwork();
@@ -275,7 +277,7 @@ public final class TunnelService extends VpnService {
    });
  }
  private void connect(final long epoch){
-  state="正在连接";probeResult="";coreEpoch=epoch;showNotice(profileImport!=null?Notice.IMPORTING:settingUp?Notice.SETUP:Notice.CONNECTING);
+  state="正在连接";probeResult="";failureDetail="";coreEpoch=epoch;showNotice(profileImport!=null?Notice.IMPORTING:settingUp?Notice.SETUP:Notice.CONNECTING);
   String stage="配置读取";HomeProblem.Kind kind=HomeProblem.Kind.PROFILE;
   try {
 
@@ -305,7 +307,7 @@ public final class TunnelService extends VpnService {
      boolean transientNetwork=code==Libbox.ErrCodeTransientNetwork;
      HomeProblem.Kind cause=transientNetwork||code==Libbox.ErrCodeNetwork?HomeProblem.Kind.NETWORK:
       code==Libbox.ErrCodeConfig?HomeProblem.Kind.PROFILE:HomeProblem.Kind.SESSION;
-     attemptFailed(epoch,cause,transientNetwork,"连接错误（"+code+"）");
+     attemptFailed(epoch,cause,transientNetwork,"连接错误（"+code+"）",Libbox.describeFailure(message));
     });}
    });
    core.setSecureStateStore(new IdentityStore(this));
@@ -372,7 +374,7 @@ public final class TunnelService extends VpnService {
     config=Libbox.generateAndroidTailscaleSetupConfig(profile,setupLine,systemDNS.toString(),getNoBackupFilesDir().getAbsolutePath());
    }else{
     StartupResult prepared=core.prepareAndroidConfigResult(profile,systemDNS.toString(),getNoBackupFilesDir().getAbsolutePath());
-    if(!prepared.getMessage().isEmpty()){attemptFailed(epoch,HomeProblem.Kind.PROFILE,prepared.getRetryable(),"准备配置失败");return;}
+    if(!prepared.getMessage().isEmpty()){attemptFailed(epoch,HomeProblem.Kind.PROFILE,prepared.getRetryable(),"准备配置失败",prepared.getDetail());return;}
     config=prepared.getValue();
    }
    preparationSockets=protectedSockets.get()-beforePreparation;
@@ -401,23 +403,26 @@ public final class TunnelService extends VpnService {
    kind=HomeProblem.Kind.SESSION;stage="启动数据面";
    StartupResult started=core.startAndroidSessionResult(profile,config,sessionDNS);
    if(!started.getMessage().isEmpty()){
-    attemptFailed(epoch,HomeProblem.Kind.SESSION,started.getRetryable(),"启动数据面失败");return;
+    attemptFailed(epoch,HomeProblem.Kind.SESSION,started.getRetryable(),"启动数据面失败",started.getDetail());return;
    }
    logTunnelOwnership("connected-ingress");
    if(stopRequested){state="未连接";finish();return;}
    awaitReady(epoch,profile,systemDNS.toString(),SystemClock.elapsedRealtime()+30000);
   }catch(Exception error){
    if(profileImport!=null){state="配置下载未完成，原配置保留";finish();return;}
-   attemptFailed(epoch,kind,error instanceof java.net.SocketException||error instanceof java.net.SocketTimeoutException,stage+"失败（"+error.getClass().getSimpleName()+"）");
+   attemptFailed(epoch,kind,error instanceof java.net.SocketException||error instanceof java.net.SocketTimeoutException,stage+"失败（"+error.getClass().getSimpleName()+"）",describe(error));
   }
  }
- private void attemptFailed(long epoch,HomeProblem.Kind kind,boolean retryable,String message){
+ private void attemptFailed(long epoch,HomeProblem.Kind kind,boolean retryable,String message,String detail){
+  String headline=FailureReason.headline(detail);if(!headline.isEmpty())message=headline;
+  failureDetail=detail;
   stopCore();
   if(stopRequested){state="未连接";finish();return;}
+  recordFailure(message,detail);
   if(retryable&&connectedNetwork==null&&!settingUp&&profileImport==null){
-   if(!ConnectionOptions.enabled(this,ConnectionOptions.HANDOVER)){finishProblem(kind,message);return;}
+   if(!ConnectionOptions.enabled(this,ConnectionOptions.HANDOVER)){finishProblem(kind,message,detail);return;}
    if(tunnel!=null){try{tunnel.close();}catch(java.io.IOException ignored){}tunnel=null;}
-  }else if(retryable&&!settingUp&&profileImport==null&&!ConnectionOptions.enabled(this,ConnectionOptions.RETRY)){finishProblem(kind,message+" · 自动重试已关闭");return;}
+  }else if(retryable&&!settingUp&&profileImport==null&&!ConnectionOptions.enabled(this,ConnectionOptions.RETRY)){finishProblem(kind,message+" · 自动重试已关闭",detail);return;}
   lifecycle.completeAttempt(epoch,false,retryable,SystemClock.elapsedRealtime());
   try{
    JSONObject result=new JSONObject(lifecycle.snapshot());
@@ -428,8 +433,8 @@ public final class TunnelService extends VpnService {
     retry=worker.schedule(this::reconcile,Math.max(1,result.getLong("retry_at_ms")-SystemClock.elapsedRealtime()),TimeUnit.MILLISECONDS);
    }else if(phase.equals("waiting_network")){
     state="等待网络恢复";showNotice(Notice.WAITING);
-   }else{finishProblem(kind,message);}
-  }catch(JSONException invalid){finishProblem(kind,message);}
+   }else{finishProblem(kind,message,detail);}
+  }catch(JSONException invalid){finishProblem(kind,message,detail);}
  }
  private void refreshTailscale(long epoch){
   if(core==null||!settingUp||coreEpoch!=epoch)return;
@@ -448,9 +453,12 @@ public final class TunnelService extends VpnService {
     probes.execute(()->{try{android.util.Log.i("XDialRuleRefresh",committed.refreshAndroidRuleSets(profile,systemDNS,base));}catch(Exception ignored){/* Valid cache and traffic remain usable. */}});
     return;
    }
-   if(SystemClock.elapsedRealtime()>=deadline){attemptFailed(epoch,HomeProblem.Kind.EXIT,true,"出口连接超时");return;}
+   if(SystemClock.elapsedRealtime()>=deadline){attemptFailed(epoch,HomeProblem.Kind.EXIT,true,"出口连接超时","");return;}
    state="正在验证出口连接";showNotice(Notice.VERIFYING);statusRefresh=worker.schedule(()->awaitReady(epoch,profile,systemDNS,deadline),1000,TimeUnit.MILLISECONDS);
-  }catch(Exception error){finishProblem(HomeProblem.Kind.EXIT,"出口未就绪，请检查 Tailscale 登录、授权和节点状态");}
+  }catch(Exception error){
+   String reason="出口未就绪，请检查 Tailscale 登录、授权和节点状态",detail=describe(error);
+   recordFailure(reason,detail);finishProblem(HomeProblem.Kind.EXIT,reason,detail);
+  }
  }
  private void publishObservation(String value){if(!value.equals(homeObservation)){homeObservation=value;selectionRevision++;}}
  private void runningScenario(JSONObject profile,boolean liveSwitch){
@@ -636,9 +644,17 @@ public final class TunnelService extends VpnService {
   }catch(Exception ignored){}
   android.util.Log.i("XDialLifecycle","phase="+phase+" tun_descriptors="+count);
  }
- private void finishProblem(HomeProblem.Kind kind,String message){
+ private static String describe(Exception error){
+  String message=error.getMessage();return message==null?"":Libbox.describeFailure(message);
+ }
+ /** Every failed attempt is recorded, including the ones that are retried. */
+ private static void recordFailure(String message,String detail){
+  android.util.Log.w("XDialFailure",message+(detail.isEmpty()?"":": "+detail));if(!detail.isEmpty())event(detail);
+ }
+ private void finishProblem(HomeProblem.Kind kind,String message){finishProblem(kind,message,"");}
+ private void finishProblem(HomeProblem.Kind kind,String message,String detail){
   if(noticeSession.end())ConnectionAlerts.disconnected(this,false);
-  if(!settingUp&&profileImport==null){homeProblem=new HomeProblem(kind,message);event(kind.title);}
+  if(!settingUp&&profileImport==null){homeProblem=new HomeProblem(kind,message,detail);event(kind.title);}
   state=message;finish();
  }
  private void finish(){showNotice(Notice.STOPPING);try{cleanup();}finally{removeNotification();stopSelf();}}

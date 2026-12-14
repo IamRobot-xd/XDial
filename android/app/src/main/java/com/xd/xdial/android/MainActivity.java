@@ -79,7 +79,14 @@ public final class MainActivity extends LocalizedActivity {
   if(needsLogin){hint.setText(companySeed?t("登录公司账号后就能连接","Sign in to your company account to connect"):t("登录账号后就能连接","Sign in to your account to connect"));}signIn.setVisibility(needsLogin?View.VISIBLE:View.GONE);if(needsLogin)signIn.setText(t("登录","Sign in to ")+requiredName);
   rate.setVisibility(ready?View.VISIBLE:View.GONE);if(ready&&home.getVisibility()==View.VISIBLE){rate.setText(traffic.sample(this,TunnelService.connectedSince));}else traffic.reset();
  }
- private void syncDuration(){long since=TunnelService.connectedSince;hint.setVisibility(since==0?View.VISIBLE:View.GONE);hint.setText(TunnelService.active?t("轻点拨盘取消","Tap the dial to cancel"):t("轻点拨盘连接","Tap the dial to connect"));if(since==0){duration.stop();duration.setVisibility(View.GONE);}else if(duration.getVisibility()!=View.VISIBLE||duration.getBase()!=since){duration.setBase(since);duration.setVisibility(View.VISIBLE);duration.start();}}
+ /** Says why the last attempt failed, both while retrying and after giving up. */
+ private String hintText(){
+  HomeProblem issue=TunnelService.homeProblem;boolean active=TunnelService.active;
+  String why=FailureReason.describe(active?TunnelService.failureDetail:issue==null?"":issue.cause,AppLanguage.english(this));
+  String action=active?t("轻点拨盘取消","Tap the dial to cancel"):t("轻点拨盘连接","Tap the dial to connect");
+  return why.isEmpty()?action:why+"\n"+action;
+ }
+ private void syncDuration(){long since=TunnelService.connectedSince;hint.setVisibility(since==0?View.VISIBLE:View.GONE);hint.setText(hintText());if(since==0){duration.stop();duration.setVisibility(View.GONE);}else if(duration.getVisibility()!=View.VISIBLE||duration.getBase()!=since){duration.setBase(since);duration.setVisibility(View.VISIBLE);duration.start();}}
  private void option(SettingsForm form,LinearLayout layout,String label,String key){Switch control=form.toggle(layout,label);control.setChecked(ConnectionOptions.enabled(this,key));control.setOnCheckedChangeListener((button,checked)->ConnectionOptions.set(this,key,checked));}
  private boolean lastActive;
  private long lastSelectionRevision;
