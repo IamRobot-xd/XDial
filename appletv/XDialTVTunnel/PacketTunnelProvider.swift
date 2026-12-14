@@ -856,11 +856,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
         #if os(iOS)
         // 系统设置开关用保存的包启动，而账号、证书或配置已经不能用：不能再拿同一份包反复失败。
+        // 没有按需启动包时场景目录只是给这份包准备的，里面同样是失效的配置，一并清掉。
         if SystemSettingsStartPolicy.shouldRevoke(
             afterFailureStage: diagnosticStage,
             startSource: SystemSettingsStartPolicy.lastStartSource(defaults: UserDefaults(suiteName: Self.appGroupID))
         ) {
             _ = OnDemandStartEnvelopeStore.clear(.systemSettings)
+            if SystemSettingsStartPolicy.shouldClearCatalogAfterRevoke(onDemand: OnDemandStartEnvelopeStore.load()) {
+                _ = ScenarioSwitchCatalogStore.clear()
+                recordTimeline("scenario_catalog_cleared", detail: "system_settings_revoked")
+            }
         }
         #endif
         setLastError(error.localizedDescription)

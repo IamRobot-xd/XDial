@@ -370,6 +370,25 @@ private final class RuntimeSpyManager: TunnelManaging {
         holdsSystemSettingsStartPackage = false
     }
 
+    /// 连接后重建场景目录返回的修订号；nil 表示没建成（默认，与协议默认实现一致）。
+    var catalogRevision: String?
+    private(set) var catalogRebuildCount = 0
+    /// 断开前系统设置启动包和场景目录是否都是这次连接备好的。
+    var settingsStartMatchesRunningCatalog = false
+
+    func rebuildScenarioCatalog(
+        inputs: [ScenarioCatalogInput],
+        policy: ScenarioAutoPolicy,
+        keepingOthers: Bool
+    ) async -> String? {
+        catalogRebuildCount += 1
+        return catalogRevision
+    }
+
+    func systemSettingsStartMatchesRunningCatalog(activeScenarioID: String) -> Bool {
+        settingsStartMatchesRunningCatalog
+    }
+
     func clearPendingAppUpdateRecovery() {
         hasPendingAppUpdateRecovery = false
         clearPendingAppUpdateRecoveryCount += 1
@@ -1949,6 +1968,91 @@ final class AppStateTests: XCTestCase {
         // 在 App 里点拨盘也会先提示缺密码：系统开关不能继续用旧账号连接。
         XCTAssertEqual(manager.systemSettingsStartRevocations, ["scenario_unavailable"])
         XCTAssertTrue(manager.heldCatalogIDs.isEmpty)
+    }
+
+    /// 连上后目录已按当前配置建好、系统设置启动包也是这次连接保存的：手动断开后不重建，
+    /// 目录和启动包原样留给系统开关冷启动；之后改了配置，照常按新配置刷新。
+    func testManualDisconnectKeepsPreparedSettingsCatalogUntilConfigurationChanges() async {
+        let engine = RuntimeSpyEngine()
+        let manager = RuntimeSpyManager(engine: engine)
+        let app = AppState(engine: engine, tunnelManager: manager, persistence: makePersistence())
+        app.currentWiFiSSID = { nil }
+        app.scenarioAutoPolicyProvider = { ScenarioAutoPolicy.make(profile: $0, enabled: false, regionScenarios: [:]) }
+        app.profile = configuredProfile()
+        XCTAssertTrue(app.save())
+        manager.catalogRevision = "running-catalog"
+        manager.settingsStartMatchesRunningCatalog = true
+
+        app.connect()
+        await waitUntil { manager.catalogRebuildCount == 1 }
+        try? await Task.sleep(for: .milliseconds(50))
+        manager.holdsSystemSettingsStartPackage = true
+        app.disconnect()
+        try? await Task.sleep(for: .milliseconds(1_000))
+
+        XCTAssertEqual(manager.stopCallCount, 1)
+        XCTAssertTrue(manager.heldCatalogIDs.isEmpty)
+        XCTAssertTrue(manager.systemSettingsStartRevocations.isEmpty)
+
+        // 回到前台等再次刷新：配置没变，仍不重建。
+        app.refreshOnDemandStandby()
+        try? await Task.sleep(for: .milliseconds(1_000))
+        XCTAssertTrue(manager.heldCatalogIDs.isEmpty)
+
+        // 改了配置：按新配置刷新目录和启动包。
+        app.profile.scenarios.append(Scenario(id: "place", name: "Place", defaultLineID: "direct"))
+        XCTAssertTrue(app.save())
+        app.refreshOnDemandStandby()
+        await waitUntil { !manager.heldCatalogIDs.isEmpty }
+        XCTAssertEqual(manager.heldCatalogIDs.first?.first, "test-scenario")
+    }
+
+    /// 启动包不是这次连接保存的（例如自检还没通过就断开），或连接期间目录没建成：断开后照常重建。
+    func testManualDisconnectRebuildsWhenSettingsPackageOrCatalogIsNotFromThisConnection() async {
+        for (revision, matches) in [("running-catalog", false), (nil, true)] as [(String?, Bool)] {
+            let engine = RuntimeSpyEngine()
+            let manager = RuntimeSpyManager(engine: engine)
+            let app = AppState(engine: engine, tunnelManager: manager, persistence: makePersistence())
+            app.currentWiFiSSID = { nil }
+            app.scenarioAutoPolicyProvider = { ScenarioAutoPolicy.make(profile: $0, enabled: false, regionScenarios: [:]) }
+            app.profile = configuredProfile()
+            XCTAssertTrue(app.save())
+            manager.catalogRevision = revision
+            manager.settingsStartMatchesRunningCatalog = matches
+
+            app.connect()
+            await waitUntil { manager.catalogRebuildCount == 1 }
+            try? await Task.sleep(for: .milliseconds(50))
+            manager.holdsSystemSettingsStartPackage = true
+            app.disconnect()
+            await waitUntil { !manager.heldCatalogIDs.isEmpty }
+
+            XCTAssertEqual(manager.heldCatalogIDs, [["test-scenario"]], "revision=\(revision ?? "nil") matches=\(matches)")
+        }
+    }
+
+    /// 连接期间改了配置还没应用：断开后目录和启动包都不是当前配置，要重建。
+    func testManualDisconnectWithPendingChangesRebuildsSettingsCatalog() async {
+        let engine = RuntimeSpyEngine()
+        let manager = RuntimeSpyManager(engine: engine)
+        let app = AppState(engine: engine, tunnelManager: manager, persistence: makePersistence())
+        app.currentWiFiSSID = { nil }
+        app.scenarioAutoPolicyProvider = { ScenarioAutoPolicy.make(profile: $0, enabled: false, regionScenarios: [:]) }
+        app.profile = configuredProfile()
+        XCTAssertTrue(app.save())
+        manager.catalogRevision = "running-catalog"
+        manager.settingsStartMatchesRunningCatalog = true
+
+        app.connect()
+        await waitUntil { manager.catalogRebuildCount == 1 }
+        try? await Task.sleep(for: .milliseconds(50))
+        app.profile.scenarios.append(Scenario(id: "place", name: "Place", defaultLineID: "direct"))
+        XCTAssertTrue(app.save())
+        manager.holdsSystemSettingsStartPackage = true
+        app.disconnect()
+        await waitUntil { !manager.heldCatalogIDs.isEmpty }
+
+        XCTAssertEqual(manager.heldCatalogIDs.first?.first, "test-scenario")
     }
 
     private static let officeTurnsVPNOff = WiFiVPNPolicy(

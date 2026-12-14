@@ -64,6 +64,87 @@ final class SystemSettingsStartTests: XCTestCase {
         XCTAssertFalse(SystemSettingsStartPolicy.mayRefresh(stored: invalid, with: standalone()))
     }
 
+    private func entry(_ envelope: OnDemandStartEnvelope) throws -> Data {
+        try JSONEncoder().encode(envelope)
+    }
+
+    /// 只靠系统设置启动包待命时，目录里其他场景的 AnyConnect 账号只能是已经连接过的：
+    /// 与启动包一致，或与目录里该场景原有的条目一致（断开后没改过）。
+    func testSettingsCatalogOnlyAdmitsVerifiedAnyConnectAccounts() throws {
+        let stored = anyConnect(scenarioID: "home")
+        let officeBefore = OnDemandStartEnvelope(
+            transport: "anyconnect",
+            parameters: ["server": "office.example.com", "username": "staff", "password": "old", "scenario_id": "office"],
+            configJSON: "{\"route\":{}}"
+        )
+        let credentials = SystemSettingsCatalogCredentials(
+            stored: stored,
+            existingEntries: ["office": try entry(officeBefore), "direct": try entry(standalone())]
+        )
+
+        // 不需要账号的场景、与启动包同一个账号的场景照常写入。
+        XCTAssertTrue(credentials.admits(entry: try entry(standalone(scenarioID: "travel")), scenarioID: "travel"))
+        XCTAssertTrue(credentials.admits(entry: try entry(anyConnect(scenarioID: "lab")), scenarioID: "lab"))
+        // 其他场景的账号断开后没改过：保留。改规则不影响。
+        let officeRules = OnDemandStartEnvelope(
+            transport: "anyconnect", parameters: officeBefore.parameters, configJSON: "{\"route\":{\"final\":\"b\"}}"
+        )
+        XCTAssertTrue(credentials.admits(entry: try entry(officeRules), scenarioID: "office"))
+
+        // 断开后改了其他场景的密码：还没在 App 里连接验证过，不写进共享钥匙串。
+        var changed = officeBefore.parameters
+        changed["password"] = "new"
+        let officeChanged = OnDemandStartEnvelope(transport: "anyconnect", parameters: changed, configJSON: "{\"route\":{}}")
+        XCTAssertFalse(credentials.admits(entry: try entry(officeChanged), scenarioID: "office"))
+        // 原有条目属于另一个场景，不能借用；新出现的 AnyConnect 场景也不写。
+        XCTAssertFalse(credentials.admits(entry: try entry(officeBefore), scenarioID: "branch"))
+        // 原来不需要账号的场景改成需要账号。
+        XCTAssertFalse(credentials.admits(entry: try entry(anyConnect(password: "x", scenarioID: "direct")), scenarioID: "direct"))
+        // 缺项、解不开的条目不写。
+        let missingPassword = OnDemandStartEnvelope(
+            transport: "anyconnect", parameters: ["server": "gateway.example.com", "username": "tester"],
+            configJSON: "{\"route\":{}}"
+        )
+        XCTAssertFalse(credentials.admits(entry: try entry(missingPassword), scenarioID: "home"))
+        XCTAssertFalse(credentials.admits(entry: Data("not json".utf8), scenarioID: "home"))
+
+        // 当前场景沿用 mayRefresh：账号变了，整份不写、撤销启动包。
+        XCTAssertTrue(credentials.admitsHeldScenario(anyConnect(scenarioID: "home")))
+        XCTAssertTrue(credentials.admitsHeldScenario(standalone(scenarioID: "home")))
+        XCTAssertFalse(credentials.admitsHeldScenario(anyConnect(password: "changed", scenarioID: "home")))
+    }
+
+    /// 启动包没有 AnyConnect 账号（上次连的是不需要账号的场景）时，只有断开前目录里已有的账号可以沿用。
+    func testSettingsCatalogFromStandalonePackageOnlyKeepsExistingAccounts() throws {
+        let office = anyConnect(scenarioID: "office")
+        let credentials = SystemSettingsCatalogCredentials(
+            stored: standalone(scenarioID: "home"), existingEntries: ["office": try entry(office)]
+        )
+        XCTAssertTrue(credentials.admits(entry: try entry(office), scenarioID: "office"))
+        XCTAssertFalse(credentials.admits(entry: try entry(anyConnect(scenarioID: "lab")), scenarioID: "lab"))
+        XCTAssertFalse(credentials.admitsHeldScenario(anyConnect(scenarioID: "home")))
+
+        // 目录为空（例如撤销后清掉了）：任何没验证过的账号都不写。
+        let empty = SystemSettingsCatalogCredentials(stored: standalone(scenarioID: "home"), existingEntries: [:])
+        XCTAssertFalse(empty.admits(entry: try entry(office), scenarioID: "office"))
+        XCTAssertTrue(empty.admits(entry: try entry(standalone(scenarioID: "office")), scenarioID: "office"))
+    }
+
+    /// 非临时失败撤销了系统设置启动包：没有按需启动包时清掉目录；按需重连还在用，或钥匙串读不了时保留。
+    func testRevokedSettingsPackageClearsCatalogOnlyWithoutOnDemandPackage() {
+        XCTAssertTrue(SystemSettingsStartPolicy.shouldClearCatalogAfterRevoke(onDemand: .missing))
+        XCTAssertFalse(SystemSettingsStartPolicy.shouldClearCatalogAfterRevoke(onDemand: .available(standalone())))
+        XCTAssertFalse(SystemSettingsStartPolicy.shouldClearCatalogAfterRevoke(onDemand: .unavailable(errSecInteractionNotAllowed)))
+        XCTAssertFalse(SystemSettingsStartPolicy.shouldClearCatalogAfterRevoke(onDemand: .corrupt))
+    }
+
+    func testAnyConnectCredentialsAreReadOnlyWhenComplete() {
+        XCTAssertEqual(SystemSettingsStartPolicy.anyConnectCredentials(of: anyConnect()),
+                       ["server": "gateway.example.com", "username": "tester", "password": "secret"])
+        XCTAssertNil(SystemSettingsStartPolicy.anyConnectCredentials(of: standalone()))
+        XCTAssertNil(SystemSettingsStartPolicy.anyConnectCredentials(of: anyConnect(password: "")))
+    }
+
     func testOnlyPermanentFailuresOfASystemSettingsStartRevokeThePackage() {
         XCTAssertTrue(SystemSettingsStartPolicy.shouldRevoke(
             afterFailureStage: "engine_failed", startSource: .systemSettings
