@@ -290,7 +290,7 @@ public final class TunnelService extends VpnService {
    if(nic==null)throw new java.net.SocketException("Interface unavailable");
    kind=HomeProblem.Kind.PROFILE;stage="配置编译";
    JSONArray systemDNS = new JSONArray();
-   for(java.net.InetAddress server : links.getDnsServers()) systemDNS.put(server.getHostAddress());
+   for(java.net.InetAddress server : links.getDnsServers()) systemDNS.put(UnderlayDNS.address(server,nic.getIndex()));
    kind=HomeProblem.Kind.SESSION;stage="核心初始化";
    String clientVersion="";
    try{
