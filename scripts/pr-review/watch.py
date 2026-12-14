@@ -173,6 +173,7 @@ def _build_snapshot_summary(
             "ci_wait_since": checks.get("ci_wait_since"),
         },
         "marker": item["marker"],
+        "author_decision_at": item.get("author_decision_at"),
         "maintainer_approved_on_head": item["maintainer_approved_on_head"],
         "action_required_runs": item["action_required_runs"],
         "fork_ci_safe": item["fork_ci_safe"],
@@ -219,6 +220,13 @@ def build_dispatch_prompt(
             f"请先核对实时 GitHub 状态避免重复留评，再补齐尚未完成的步骤。\n\n"
         )
 
+    if item.get("author_decision_at") and item["action"] == "ready_to_merge":
+        return (
+            f"{preamble}仓库管理员已本人确认自己的 PR {url}。仅调用 "
+            f"`python3 {ops_dir}/scripts/pr-review/scan.py merge {number} {head_sha}` 实时复核并正常合入。"
+            "若未通过则停止，不得代签、追加批准或绕过保护。"
+        )
+
     return (
         f"{preamble}"
         f"请在本 Cindy 专属任务中处理 {url} 的自动审核流转。\n\n"
@@ -229,6 +237,7 @@ def build_dispatch_prompt(
         f"本次扫描快照（操作前请核对实时 head SHA 仍一致）：\n"
         f"```json\n{json.dumps(summary, ensure_ascii=False, indent=2)}\n```\n\n"
         f"通用约束：\n"
+        f"- 只有作者本人能主动提交自批决定。严禁代签或自动生成作者决定标记。\n"
         f"- 如本会话尚未展示该 PR 卡片，用 `cindy-github` 的 `pr_card` 仅传 `repo` 和 `pr` 展示 {url}；"
         f"**严禁开启 `/pr` 自动跟进心跳、严禁传 `claim_follow=true` 或创建额外 PR 定时任务**（外部 PR 审核统一由本扫描器单写者驱动）。\n"
         f"- 本会话由 `sessions.dispatch` 派发，无绑定的 schedule run，**不要调用 `schedule_notify_current_run` 或 `schedule_silence_current_run`**。\n"

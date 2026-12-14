@@ -1,18 +1,26 @@
 # PR 自动审核流程
 
-本文定义 `xindong/XDial` 仓库对内部协作者与外部 PR（`author != reviewer`）的自动审核、分类、放行、合入与超时兜底机制。
+本文定义 `xindong/XDial` 仓库对内部协作者与外部 PR的自动审核、分类、放行、合入与超时兜底机制。
 
 ## 1. 适用范围、内部仓库定位与权限边界
 
 - **仓库管理员**由 GitHub 仓库的有效 `ADMIN` 权限决定。直接授予或通过组织继承权限的管理员均可参与，增减成员无需改动脚本。扫描、审批收尾和合入时实时读取完整名单，名单为空、获取失败或分页不完整时停止处理。
-- **自动化账号**由本机 `reviewer` 或 `--reviewer` 指定，负责写入标记、同步标签和执行合并。配置这个账号不会授予决策权。产品类和已转交的 PR 必须由作者之外的任一管理员在当前提交上单独批准，自动收尾的结构化标记不能充当该批准。任一管理员在当前提交上仍要求修改时，其他管理员的批准不足以放行。敏感 CI 需要管理员明确授权，使用 `--force-maintainer-approved` 前也会复核当前提交上的批准。
+- **自动化账号**由本机 `reviewer` 或 `--reviewer` 指定，负责写入标记、同步标签和执行合并。配置这个账号不会授予决策权。产品类和已转交的 PR 必须由任一管理员在当前提交上单独批准，自动收尾的结构化标记不能充当该批准。任一管理员在当前提交上仍要求修改时，其他管理员的批准不足以放行。敏感 CI 需要管理员明确授权，使用 `--force-maintainer-approved` 前也会复核当前提交上的批准。
+- **管理员作者可以主动自批**。在 GitHub 的 Files changed 页面选择 Review changes，提交一条 Comment 类型的 Review，在正文最后一行写入以下标记，替换为本次提交的完整 SHA 和目标分支。
+
+  ```text
+  <!-- xdial-maintainer-decision head=<40位head_sha> base=<目标分支> decision=merge -->
+  ```
+
+  只接受当前管理员本人提交且与 PR 作者 GitHub 用户 ID 一致的 Review。普通评论、机器人和代签均无效。已转交的 PR 须在转交之后提交决定。更新提交或更换目标分支后须重新确认。自动化不会生成该标记，也不会代替作者提交 Approve。自批只表示作者同意正常合入，不授权放行敏感 CI，不能代替 GitHub 分支保护要求的他人批准，也不能跳过其他管理员的否决。CI、机器人评审等待期、未解决线程、暂停标签和正常合并条件仍有效，禁止在此路径上使用 `--admin`。
+
 - **仓库定位与内外分流**：本仓库为心动公司内部维护和使用的工具，不对外提供支持，也不接受外部功能 PR（外部定制需求欢迎按 MIT 协议自行 fork 维护）。
   - **内部同事（`OWNER` / `MEMBER` / `COLLABORATOR`）及本机白名单（`trusted_fork_authors`）**：纳入自动审核流程；建议直接在本仓开分支提 PR，避免 fork CI 审批与 fork 缺 CodeQL 带来的额外门禁处理。
   - **未被放行的非组织成员外部 fork PR**（不在 `trusted_fork_authors`、当前提交无自动化标记及仓库管理员批准）：由零 Token 扫描层直接调用 `scripts/pr-review/scan.py handle-external` 按本机配置 `external_pr_policy` 处置，**不放行 CI、不创建审核会话、不打扰仓库管理员**：
     - `hold`（默认）：礼貌留言说明本仓仅限内部使用（若为同事请改用 `xindong` 组织账号提交或联系维护者加白），打 `review:external` 与 `on-hold` 静默挂起；若仓库管理员后续手动移除 `on-hold` 则重新进入常规审核流。
     - `close`：礼貌留言说明、打 `review:external` 并自动关闭 PR。仅有 `review:external` 不代表关闭完成；关闭失败后仍开放、且不受 `on-hold` 等暂缓标签保护的 PR 会在下一轮重试关闭。
     - `review`：临时回退为人工确认模式（按 `needs_maintainer_ci_approval` / `needs_review` 升级给仓库管理员）。
-  - 自动化账号提交的 PR 仍由各任务自身的 `/pr` 跟进流程处理，本机制不介入，避免双写冲突。
+  - 自动化账号提交的 PR 若未主动自批，仍由各任务自身的 `/pr` 跟进流程处理，本机制不介入，避免双写冲突。
 - **目标分支**：
   - 仅目标为 `main` 的**纯 Bug 修复 / 工程维护** PR 在全部门禁通过后允许自动 `APPROVE` 并合入。
   - 目标为 `xdial-beta` 或其他非 `main` 分支的 PR，一律升级给仓库管理员确认，不自动合入。
@@ -31,7 +39,7 @@
    - **实时触发**：Cindy GitHub App 订阅 `xindong/xdial` 的 `pull_request`、`pull_request_review`、`check_suite.completed` 事件。
    - **每 15 分钟定时兜底**：覆盖主机短暂休眠、CI 完成、机器人审完、仓库管理员在 GitHub 直接 Approve 以及 SLA 超时检测。
 2. **零 Token 扫描层**（`scripts/pr-review/watch.py` + `scripts/pr-review/scan.py`）：
-   - 扫描全部 `open` 且 `author != reviewer` 的 PR，结合本机私有配置 `~/.local/state/xdial-pr-review/config.json`（`trusted_fork_authors`、`author_aliases`、`external_pr_policy`）计算确定性状态与指纹。
+   - 扫描未跳过的开放 PR，以及原本跳过但作者已主动自批的 PR，结合本机私有配置 `~/.local/state/xdial-pr-review/config.json`（`trusted_fork_authors`、`author_aliases`、`external_pr_policy`）计算确定性状态与指纹。
    - 命中非组织外部 fork PR 策略时直接执行 `scan.py handle-external`，**0 Token 消耗、不建会话**。
    - 没有新状态变化或处于纯等待态（如草稿、`on-hold`、CI 仍在正常排队、GitHub 临时 `mergeable=UNKNOWN` 重算中、作者尚未处理完 CI 失败、未解决线程或合并冲突且未超 SLA）时直接退出，**0 Token 消耗**。
    - 仅当存在待执行动作（需放行 fork CI、作者已清零问题可做最终审核、可合并、需找仓库管理员确认）或首次触发某条 SLA 提醒时，通过 `sessions.dispatch` 创建或唤醒该 PR 的专属 Cindy 会话（标题 `XDial PR #<number> 审核`）。
@@ -158,9 +166,9 @@ LaunchServices 夹具由 GitHub macOS CI 的临时目录测试覆盖。真实 De
 
 所有自动合入必须通过 `scripts/pr-review/scan.py merge <pr> <head_sha>` 执行，脚本在合入前重新向 GitHub 实时校验：
 
-1. PR 处于 `OPEN`、非草稿、`base == main`、`author != reviewer`，实时 `head SHA` 等于 `<head_sha>`；
+1. PR 处于 `OPEN`、非草稿、`base == main`，实时 `head SHA` 等于 `<head_sha>`；
 2. 未挂 `on-hold` / `hold` / `do-not-merge` 标签；
-3. 存在自动化账号在当前 `<head_sha>` 上提交的有效 `xdial-review` 标记且 `verdict=pass`；若 `kind=product`，还必须存在仓库管理员对当前 `<head_sha>` 的 `APPROVED` Review；
+3. 已验证管理员作者自批，或满足以下常规审批要求。存在自动化账号在当前 `<head_sha>` 上提交的有效 `xdial-review` 标记且 `verdict=pass`；若 `kind=product`，还必须存在仓库管理员对当前 `<head_sha>` 的 `APPROVED` Review；
 4. 未解决的 review thread（含 active 与 outdated）数量为 `0`；
 5. 全部必过 `CI` 工作流作业在 `<head_sha>` 上为 `SUCCESS`，且不存在失败或进行中的检查：
    - `Go (lint + vet + test)`
@@ -174,7 +182,7 @@ LaunchServices 夹具由 GitHub macOS CI 的临时目录测试覆盖。真实 De
 6. `mergeable == MERGEABLE`（无合并冲突；若 GitHub 刚因 `main` 推进处于瞬态 `mergeable=UNKNOWN`，扫描器先进入静默等待态待下轮重算，不误报阻塞）；
 7. **合并方式与 Fork CodeQL 窄例外**：
    - 若 `mergeStateStatus == CLEAN`：常规合并 `gh pr merge --repo xindong/XDial <pr> --merge --match-head-commit <head_sha>`。
-   - **窄例外**：若 `mergeStateStatus == BLOCKED` **且** `from_fork == true` **且** 上述第 1–6 条全部满足（含所有 GraphQL 集合完整翻页、无截断）**且** 当前 `<head_sha>` 已有仓库管理员的 `APPROVED` Review **且** 实时查询 `repos/xindong/XDial/rules/branches/main` 与 classic branch protection 确认除公开仓 fork PR 未触发的默认 `CodeQL` / `code_quality` 外，所有其他规则（必过检查、审批人数、未解决线程、允许的合并方式、无其他未知规则或 classic protection、无活跃 `CHANGES_REQUESTED`）全部满足：允许以 `--admin --merge --match-head-commit <head_sha>` 合入，并在 PR 留收尾说明记录原因；若规则无法查询或存在任意其他未满足/未识别规则，强制 fail-closed 拒绝合入。
+   - **窄例外**（不适用于作者自批）：若 `mergeStateStatus == BLOCKED` **且** `from_fork == true` **且** 上述第 1–6 条全部满足（含所有 GraphQL 集合完整翻页、无截断）**且** 当前 `<head_sha>` 已有仓库管理员的 `APPROVED` Review **且** 实时查询 `repos/xindong/XDial/rules/branches/main` 与 classic branch protection 确认除公开仓 fork PR 未触发的默认 `CodeQL` / `code_quality` 外，所有其他规则（必过检查、审批人数、未解决线程、允许的合并方式、无其他未知规则或 classic protection、无活跃 `CHANGES_REQUESTED`）全部满足：允许以 `--admin --merge --match-head-commit <head_sha>` 合入，并在 PR 留收尾说明记录原因；若规则无法查询或存在任意其他未满足/未识别规则，强制 fail-closed 拒绝合入。
    - **同仓 PR 绝不绕过**：若非 fork PR 却 `BLOCKED`（例如同仓 PR 的 CodeQL 报错或未跑完），脚本强制拒绝合入，交作者或人工处理。
 
 ## 8. SLA 与防沉底保障

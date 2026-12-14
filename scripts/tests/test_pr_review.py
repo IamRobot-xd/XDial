@@ -402,6 +402,82 @@ class MaintainerTests(TestCase):
             run.assert_not_called()
 
 
+class AuthorDecisionTests(TestCase):
+    @staticmethod
+    def own_pr(login="review-bot", **kwargs):
+        actor = {"__typename": "User", "id": "user-1", "login": login}
+        review = _review(author=login, body=f"<!-- xdial-maintainer-decision head={SHA_A} base=main decision=merge -->")
+        review["author"] = dict(actor)
+        pr = _make_pr(author=login, reviews=[review], **kwargs)
+        pr["author"] = actor
+        return pr
+
+    def test_skipped_author_can_opt_in_through_scan_and_normal_merge(self):
+        pr = self.own_pr()
+        unsigned = self.own_pr()
+        unsigned["reviews"]["nodes"] = []
+        config = {"reviewer": "review-bot", "skip_authors": ["review-bot"]}
+        parser = scan.build_parser()
+        output = io.StringIO()
+        with (
+            mock.patch.object(scan, "load_local_config", return_value=config),
+            mock.patch.object(scan, "fetch_open_prs", return_value=[pr, unsigned]),
+            mock.patch.object(scan, "fetch_action_required_runs", return_value={}),
+            mock.patch.object(scan, "fetch_single_pr", return_value=pr),
+            mock.patch.object(scan, "fetch_maintainers", return_value={"review-bot"}) as admins,
+            mock.patch.object(scan, "fetch_branch_rules_state", return_value=([], False)),
+            mock.patch.object(scan, "run_gh") as run,
+            mock.patch.object(sys, "stdout", output),
+        ):
+            scan.cmd_scan(parser.parse_args(["scan"]))
+            item, = json.loads(output.getvalue())["prs"]
+            self.assertEqual(item["action"], "ready_to_merge")
+            prompt = watch.build_dispatch_prompt(item, ROOT)
+            self.assertIn(f"scan.py merge 72 {SHA_A}", prompt)
+            self.assertNotIn("post-review", prompt)
+            scan.cmd_merge(parser.parse_args(["merge", "72", SHA_A]))
+            self.assertIn("--match-head-commit", run.call_args.args[0])
+            self.assertNotIn("--admin", run.call_args.args[0])
+            admins.return_value = {"other"}
+            with self.assertRaises(scan.CommandError):
+                scan.cmd_merge(parser.parse_args(["merge", "72", SHA_A]))
+            self.assertEqual(run.call_count, 1)
+
+    def test_admin_author_decision_with_other_automation_login_and_strict_binding(self):
+        pr = self.own_pr("alice")
+        item = _evaluate_pr(pr, maintainers={"alice"}, now=NOW)
+        self.assertTrue(item["merge_eligibility"]["eligible"])
+        self.assertFalse(_evaluate_pr(pr, now=NOW)["merge_eligibility"]["eligible"])
+        review = pr["reviews"]["nodes"][0]
+        for field, invalid in [
+            ("author", {**review["author"], "__typename": "Bot"}),
+            ("author", {**review["author"], "id": "different"}),
+            ("commit", {"oid": SHA_B}), ("state", "PENDING"), ("state", "APPROVED"),
+            ("body", review["body"].replace("main ", "dev ")),
+            ("body", review["body"].replace(SHA_A, SHA_B)),
+            ("body", review["body"] + " extra"), ("submittedAt", "bad"),
+            ("submittedAt", "2099-01-01T00:00:00Z"), ("submittedAt", "2026-12-01T09:00:00Z"),
+        ]:
+            with self.subTest(field=field), mock.patch.dict(review, {field: invalid}):
+                self.assertFalse(_evaluate_pr(pr, maintainers={"alice"}, now=NOW)["merge_eligibility"]["eligible"])
+        with self.assertRaises(ValueError):
+            scan.build_review_body_with_marker(review["body"], head_sha=SHA_A, base_ref="main", kind="bug", verdict="pass")
+
+    def test_author_decision_does_not_clear_merge_gates(self):
+        for kwargs in [
+            {"review_decision": "REVIEW_REQUIRED"}, {"merge_state_status": "BLOCKED"},
+            {"labels": ["on-hold"]}, {"unresolved_threads": 1}, {"checks": []},
+            {"is_draft": True}, {"reviews_has_next": True},
+        ]:
+            with self.subTest(kwargs=kwargs):
+                self.assertFalse(_evaluate_pr(self.own_pr(**kwargs), now=NOW)["merge_eligibility"]["eligible"])
+        pr = self.own_pr()
+        pr["reviews"]["nodes"].append(_review(author="bob", state="CHANGES_REQUESTED"))
+        item = _evaluate_pr(pr, maintainers={"review-bot", "bob"}, now=NOW)
+        self.assertFalse(item["merge_eligibility"]["eligible"])
+        self.assertEqual(item["action"], "waiting_author")
+
+
 class ForkCISafetyTests(TestCase):
     def test_blocks_sensitive_paths_including_case_variants_even_for_org_members(self):
         for bad_path in (

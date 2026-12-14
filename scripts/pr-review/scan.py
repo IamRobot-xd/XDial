@@ -186,7 +186,7 @@ isCrossRepository
 mergeable
 mergeStateStatus
 reviewDecision
-author { login }
+author { __typename login ... on User { id } }
 labels(first: 100) {
   pageInfo { hasNextPage endCursor }
   nodes { name }
@@ -206,7 +206,7 @@ reviews(first: 100) {
     body
     submittedAt
     authorAssociation
-    author { login }
+    author { __typename login ... on User { id } }
     commit { oid }
   }
 }
@@ -216,7 +216,7 @@ comments(first: 100) {
     createdAt
     updatedAt
     body
-    author { login }
+    author { __typename login ... on User { id } }
   }
 }
 commits(last: 1) {
@@ -319,7 +319,7 @@ query($owner: String!, $repo: String!, $number: Int!, $after: String!) {
           body
           submittedAt
           authorAssociation
-          author { login }
+          author { __typename login ... on User { id } }
           commit { oid }
         }
       }
@@ -338,7 +338,7 @@ query($owner: String!, $repo: String!, $number: Int!, $after: String!) {
           createdAt
           updatedAt
           body
-          author { login }
+          author { __typename login ... on User { id } }
         }
       }
     }
@@ -611,6 +611,43 @@ def fetch_maintainers(repo: str) -> set[str]:
         if not after:
             break
     raise CommandError(f"cannot establish complete repository admin list for {repo}")
+
+
+def author_decision_at(
+    pr: dict[str, Any], maintainers: set[str], reviewer: str, now: datetime,
+) -> str | None:
+    """Recognize only an explicit COMMENT review by this PR's current administrator author."""
+    actor = pr.get("author") or {}
+    login = (actor.get("login") or "").lower()
+    if actor.get("__typename") != "User" or not actor.get("id") or login not in maintainers:
+        return None
+    sha = (pr.get("headRefOid") or "").lower()
+    base = pr.get("baseRefName")
+    if not re.fullmatch(r"[a-f0-9]{40}", sha) or not base or "reviews" in detect_pr_truncation(pr):
+        return None
+    reviews = (pr.get("reviews") or {}).get("nodes") or []
+    handoff = parse_review_marker(reviews, head_sha=sha, base_ref=base, reviewer=reviewer, escalation_only=True)
+    after = parse_iso8601(handoff.submitted_at) if handoff else None
+    created = parse_iso8601(pr.get("createdAt"))
+    commits = (pr.get("commits") or {}).get("nodes") or []
+    commit = (commits[-1].get("commit") or {}) if commits else {}
+    pushed = parse_iso8601(commit.get("pushedDate") or commit.get("committedDate"))
+    if commit.get("oid") != sha or not pushed or not created or (handoff and not after):
+        return None
+    expected = f"<!-- xdial-maintainer-decision head={sha} base={base} decision=merge -->"
+    for review in reviews:
+        user = review.get("author") or {}
+        if (review.get("state") != "COMMENTED" or user.get("__typename") != "User"
+                or user.get("id") != actor["id"] or (user.get("login") or "").lower() != login
+                or (review.get("commit") or {}).get("oid") != sha):
+            continue
+        lines = (review.get("body") or "").strip().splitlines()
+        if not lines or lines[-1].strip() != expected:
+            continue
+        submitted = parse_iso8601(review.get("submittedAt"))
+        if submitted and max(created, pushed) <= submitted <= now and (not after or submitted > after):
+            return review["submittedAt"]
+    return None
 
 
 @dataclass(frozen=True)
@@ -1174,6 +1211,8 @@ def compute_merge_eligibility(
     marker: ReviewMarker | None,
     decision: MaintainerDecision,
     requires_decision: bool,
+    author_decided: bool,
+    bots_settled: bool,
     reviews: list[dict[str, Any]] | None = None,
     head_sha: str = "",
     review_decision: str | None = None,
@@ -1190,7 +1229,7 @@ def compute_merge_eligibility(
         blockers.append(f"PR state is {pr_state}")
     if is_draft:
         blockers.append("PR is draft")
-    if author.lower() == reviewer.lower():
+    if author.lower() == reviewer.lower() and not author_decided:
         blockers.append("PR authored by reviewer")
     if base_ref != "main":
         blockers.append(f"base branch is {base_ref!r} (auto-merge only targets main)")
@@ -1216,7 +1255,14 @@ def compute_merge_eligibility(
         blockers.append("incomplete maintainer review data")
     if decision.changes_requested_at:
         blockers.append("active maintainer CHANGES_REQUESTED on current head")
-    if marker is None:
+    if author_decided:
+        if not bots_settled:
+            blockers.append("waiting for bot reviews")
+        if review_decision not in (None, "APPROVED"):
+            blockers.append(f"GitHub reviewDecision={review_decision}")
+        if marker and marker.verdict == "changes_requested":
+            blockers.append("reviewer requested changes")
+    elif marker is None:
         blockers.append("missing valid xdial-review marker on current head")
     elif marker.verdict != "pass":
         blockers.append(f"review verdict is {marker.verdict}")
@@ -1233,7 +1279,7 @@ def compute_merge_eligibility(
         ms = merge_state_status.upper()
         if ms == "CLEAN":
             merge_mode = "normal"
-        elif ms == "BLOCKED":
+        elif ms == "BLOCKED" and not author_decided:
             if (
                 from_fork
                 and not checks["codeql_present"]
@@ -1423,8 +1469,12 @@ def evaluate_pr(
     decision = maintainer_decision(
         pr, maintainers=maintainers, reviewer=reviewer, require_manual=requires_decision,
     )
-    maintainer_approved = decision.approved
-    maintainer_approved_at = decision.approved_at
+    # Merge-only consent never grants fork CI approval or an admin merge exception.
+    self_approval = author_decision_at(pr, maintainers, reviewer, now)
+    if decision.changes_requested_at or decision.incomplete:
+        self_approval = None
+    maintainer_approved = decision.approved or bool(self_approval)
+    maintainer_approved_at = self_approval or decision.approved_at
     checks = summarize_checks(pr)
     bots = summarize_bot_reviews(pr, head_sha)
     blocking_action_required = action_required_runs if checks["missing_required"] else []
@@ -1459,6 +1509,8 @@ def evaluate_pr(
         marker=marker,
         decision=decision,
         requires_decision=requires_decision,
+        author_decided=bool(self_approval),
+        bots_settled=bots_settled,
         reviews=reviews,
         head_sha=head_sha,
         review_decision=review_decision,
@@ -1531,6 +1583,20 @@ def evaluate_pr(
         reason = "PR has merge conflicts with base branch; waiting for author"
         if marker and marker.submitted_at:
             anchor_time = parse_iso8601(marker.submitted_at) or anchor_time
+    elif self_approval:
+        needs_agent = merge_check["eligible"]
+        if needs_agent:
+            action, reason = "ready_to_merge", "administrator author explicitly approved this head"
+        elif checks["failed_checks"]:
+            action, reason = "blocked_ci_failed", "CI failed; waiting for author"
+        elif not checks["all_required_green"]:
+            action, reason = "waiting_ci", "waiting for CI"
+        elif not bots_settled:
+            action, reason = "waiting_bots", "waiting for bot reviews"
+        elif unresolved_threads > 0 or (marker and marker.verdict == "changes_requested"):
+            action, reason = "waiting_author", "outstanding review feedback"
+        else:
+            action, reason = "blocked_merge_gate", "; ".join(merge_check["blockers"])
     elif marker is None:
         # The final review only starts after the author has cleared every CI failure
         # and reviewer thread and the bots have finished. Until then stay silent and
@@ -1665,6 +1731,7 @@ def evaluate_pr(
             else None
         ),
         "maintainer_approved": maintainer_approved,
+        "author_decision_at": self_approval,
         "unresolved_threads": unresolved_threads,
         "mergeable": mergeable if include_merge_state else None,
         "merge_state_status": merge_state_status if include_merge_state else None,
@@ -1712,6 +1779,7 @@ def evaluate_pr(
             else None
         ),
         "maintainer_approved_on_head": maintainer_approved,
+        "author_decision_at": self_approval,
         "maintainer_approved_at": maintainer_approved_at,
         "action_required_runs": [
             {"id": r["id"], "name": r.get("name"), "created_at": r.get("created_at")}
@@ -1993,13 +2061,15 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
     skip_authors.add(reviewer.lower())
     open_prs = fetch_open_prs(args.repo)
+    maintainers = fetch_maintainers(args.repo) if open_prs else set()
+    now = datetime.now(timezone.utc)
     candidates = [
         pr
         for pr in open_prs
         if ((pr.get("author") or {}).get("login") or "").lower() not in skip_authors
+        or author_decision_at(pr, maintainers, reviewer, now)
     ]
 
-    maintainers = fetch_maintainers(args.repo) if candidates else set()
     action_req_by_sha = fetch_action_required_runs(args.repo) if candidates else {}
     rules_cache: dict[str, tuple[list[dict[str, Any]] | None, bool | None]] = {}
 
@@ -2148,6 +2218,8 @@ def build_review_body_with_marker(
 ) -> str:
     """Normalize review body and append a verified single-line xdial-review marker."""
     cleaned = raw_body.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if "xdial-maintainer-decision" in cleaned:
+        raise ValueError("only an administrator author may submit their own decision on GitHub")
     if not cleaned:
         raise ValueError("review body must not be empty")
     if "\n" not in cleaned and "\\n" in cleaned:
