@@ -14,7 +14,7 @@ import (
 // PrepareAndroidSwitch builds resources and a complete candidate while the
 // stable ingress and source keep serving. All temporary sockets belong to the
 // source's captured protected Underlay; Stop cancels the entire borrower.
-func (l *Libbox) PrepareAndroidSwitch(profileJSON, systemDNSJSON, basePath, interfacesJSON, defaultName string, defaultIndex int) error {
+func (l *Libbox) PrepareAndroidSwitch(profileJSON, systemDNSJSON, basePath, interfacesJSON, defaultName string, defaultIndex int, resolver AndroidServerResolver) error {
 	l.mu.Lock()
 	if !l.running || l.cleaning || l.packetIngress == nil || l.androidSwitchCancel != nil || l.switchCommitInProgress || l.switchPreparing || l.preparedSwitch != nil || l.retiredSwitch != nil || l.switchRetireInProgress {
 		l.mu.Unlock()
@@ -85,7 +85,7 @@ func (l *Libbox) PrepareAndroidSwitch(profileJSON, systemDNSJSON, basePath, inte
 		if err != nil {
 			return err
 		}
-		address, err := preparation.resolveAndroidServerContext(parent, line.VPNServer, systemDNSJSON)
+		address, err := resolveAndroidServerContext(parent, line.VPNServer, resolver)
 		if err != nil {
 			return err
 		}

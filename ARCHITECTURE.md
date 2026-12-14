@@ -602,8 +602,13 @@ Android 沙箱限制 Go 的 netlink 接口查询，宿主通过 NetworkInterface
 LinkProperties 提供 name/index/type 与可选 facts（MTU/flags/addresses）。
 有 facts 时采用系统快照，缺失时沿用 Apple 原有补齐路径；无效快照原子拒绝。
 Android 同时将 LinkProperties 的 DNS 顺序传给 Go 编译器，Go 用它生成移动
-DNS fallback transport，平台不自行解析或裁决。禁止把固定公共 DNS 的可达性
-当作所有 Underlay 的前提。
+DNS fallback transport，用户流量的 DNS 分流仍由 sing-box 裁决。禁止把固定公共 DNS
+的可达性当作所有 Underlay 的前提。
+
+仅 AnyConnect 服务器域名使用绑定同一底层 Network 的 Android 系统解析器。首次连接、
+重连与场景切换均由 Go 选定服务器、控制 6 秒超时与取消、取首个 IPv4，并保留域名用于
+TLS 验证。Android 10 及以上用 `DnsResolver.query` 查询 A 记录，旧版用
+`Network.getAllByName`。缺少绑定网络时禁止回退到默认网络，避免解析进入自身 TUN。
 
 Android 与 iOS 同样分工：自动场景的“Wi-Fi > 地区”优先级由 `core/mobile` 场景控制器裁决，
 平台只上报 Wi-Fi 名称和出口地区；场景模板、已有 VPN 账号的查看与修改、Tailscale 出口保存、公司预置
