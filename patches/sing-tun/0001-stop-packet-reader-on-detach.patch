@@ -1,0 +1,72 @@
+--- a/stack_gvisor_filter.go
++++ b/stack_gvisor_filter.go
+@@ -24,6 +24,12 @@
+ }
+ 
+ func (w *LinkEndpointFilter) Attach(dispatcher stack.NetworkDispatcher) {
++	// A nil dispatcher detaches the NIC. Wrapping it in a filter would hide that
++	// from the endpoint and leave its packet reader running on the TUN.
++	if dispatcher == nil {
++		w.LinkEndpoint.Attach(nil)
++		return
++	}
+ 	w.LinkEndpoint.Attach(&networkDispatcherFilter{
+ 		NetworkDispatcher:    dispatcher,
+ 		broadcastAddress:     w.BroadcastAddress,
+--- /dev/null
++++ b/stack_gvisor_filter_xdial_test.go
+@@ -0,0 +1,54 @@
++//go:build with_gvisor && linux
++
++package tun
++
++import (
++	"testing"
++	"time"
++
++	"github.com/sagernet/gvisor/pkg/tcpip"
++	"github.com/sagernet/gvisor/pkg/tcpip/link/fdbased"
++	"github.com/sagernet/gvisor/pkg/tcpip/stack"
++
++	"golang.org/x/sys/unix"
++)
++
++type xdialCountingDispatcher struct{ packets chan struct{} }
++
++func (d *xdialCountingDispatcher) DeliverNetworkPacket(tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {
++	d.packets <- struct{}{}
++}
++
++func (d *xdialCountingDispatcher) DeliverLinkPacket(tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {}
++
++// Detaching must stop the reader goroutine. A reader that survives keeps the TUN
++// open and steals packets from the next stack that reads the same descriptor.
++func TestXDialFilterDetachStopsPacketReader(t *testing.T) {
++	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer unix.Close(fds[0])
++	defer unix.Close(fds[1])
++	endpoint, err := fdbased.New(&fdbased.Options{FDs: []int{fds[0]}, MTU: 1500})
++	if err != nil {
++		t.Fatal(err)
++	}
++	filter := &LinkEndpointFilter{LinkEndpoint: endpoint}
++	filter.Attach(&xdialCountingDispatcher{packets: make(chan struct{}, 8)})
++	filter.Attach(nil)
++
++	if endpoint.IsAttached() {
++		t.Error("endpoint is still attached after Attach(nil)")
++	}
++	stopped := make(chan struct{})
++	go func() {
++		endpoint.Wait()
++		close(stopped)
++	}()
++	select {
++	case <-stopped:
++	case <-time.After(3 * time.Second):
++		t.Fatal("packet reader goroutine is still running after Attach(nil)")
++	}
++}

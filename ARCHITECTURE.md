@@ -598,6 +598,8 @@ Android 与 iOS 同样分工：自动场景的“Wi-Fi > 地区”优先级由 `
 模板挑选代理线路时，能否生成出站由核心现有的 `GenerateConnectionPlan` 判定。
 公司预置与其他平台共用同一份 `Seed.json`，构建时注入，代码不含公司内容。
 
-当前仅完成隔离模拟器 Direct 的 DNS/HTTPS 接入验收；协议自建 socket、登录、
-自动场景、网络恢复与 Apple 控制面迁移尚未交付，详见
+当前已完成隔离模拟器 Direct 的 DNS/HTTPS 接入验收，以及连接中换网的网络恢复：两台
+Android 12 真机来回切换 Wi-Fi 后保持可用，断开时立即释放 TUN；入口关闭时停止其
+packet reader，同一 TUN 不留第二个读取者。协议自建 socket、登录、连接中的自动场景
+观察与 Apple 控制面迁移尚未交付，详见
 [全平台计划](docs/plans/cross-platform.md)与[Android 验收](docs/verification/android-checkpoint.md)。

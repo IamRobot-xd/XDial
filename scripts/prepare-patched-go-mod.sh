@@ -14,6 +14,9 @@ patch_dir="${repo_root}/patches/tailscale"
 sing_box_module_path="github.com/sagernet/sing-box"
 sing_box_expected_version="v1.14.0-beta.2"
 sing_box_patch_dir="${repo_root}/patches/sing-box"
+sing_tun_module_path="github.com/sagernet/sing-tun"
+sing_tun_expected_version="v0.8.12-0.20260724023008-68aa7bdc2819"
+sing_tun_patch_dir="${repo_root}/patches/sing-tun"
 sslcon_source_dir="${repo_root}/third_party/sslcon"
 sslcon_patch_dir="${repo_root}/patches/sslcon"
 
@@ -39,6 +42,10 @@ write_input_manifest() {
 		cksum "${input_file}"
 	done
 	for input_file in "${sing_box_patch_dir}"/*.patch; do
+		[[ -f "${input_file}" ]] || continue
+		cksum "${input_file}"
+	done
+	for input_file in "${sing_tun_patch_dir}"/*.patch; do
 		[[ -f "${input_file}" ]] || continue
 		cksum "${input_file}"
 	done
@@ -159,6 +166,7 @@ case "${1:-}" in
 			-f "${output_dir}/xdial.work" &&
 			-d "${output_dir}/tailscale" &&
 			-d "${output_dir}/sing-box" &&
+			-d "${output_dir}/sing-tun" &&
 			-d "${output_dir}/sslcon" &&
 			-f "${output_dir}/${input_manifest_name}" \
 		]] && cmp -s \
@@ -194,6 +202,16 @@ if [[ "${sing_box_actual_version}" != "${sing_box_expected_version}" ]]; then
 	exit 1
 fi
 
+sing_tun_actual_version="$(
+	cd "${repo_root}"
+	GOWORK=off GOFLAGS= go list -mod=readonly -m -f '{{.Version}}' "${sing_tun_module_path}"
+)"
+if [[ "${sing_tun_actual_version}" != "${sing_tun_expected_version}" ]]; then
+	echo "error: ${sing_tun_module_path} is ${sing_tun_actual_version}; patch expects ${sing_tun_expected_version}" >&2
+	echo "error: review the upstream fix before changing the pinned version" >&2
+	exit 1
+fi
+
 case "${output_dir}" in
 	"${repo_root}"/build/*) ;;
 	*)
@@ -216,6 +234,9 @@ GOWORK=off GOFLAGS= go mod download \
 GOWORK=off GOFLAGS= go mod download \
 	-modfile="${staging_dir}/xdial.mod" \
 	"${sing_box_module_path}@${sing_box_expected_version}"
+GOWORK=off GOFLAGS= go mod download \
+	-modfile="${staging_dir}/xdial.mod" \
+	"${sing_tun_module_path}@${sing_tun_expected_version}"
 
 module_cache="$(GOWORK=off GOFLAGS= go env GOMODCACHE)"
 source_dir="${module_cache}/${module_path}@${expected_version}"
@@ -474,6 +495,33 @@ if grep -Eq 'DebugPickNewDERP\(|DebugForcePreferDERP\(|RotateDiscoKey\(|SetDisco
 	exit 1
 fi
 
+sing_tun_source_dir="${module_cache}/${sing_tun_module_path}@${sing_tun_expected_version}"
+if [[ ! -d "${sing_tun_source_dir}" ]]; then
+	echo "error: downloaded module directory not found: ${sing_tun_source_dir}" >&2
+	exit 1
+fi
+patched_sing_tun_dir="${staging_dir}/sing-tun"
+cp -R "${sing_tun_source_dir}" "${patched_sing_tun_dir}"
+chmod -R u+w "${patched_sing_tun_dir}"
+
+sing_tun_patch_files=()
+for patch_file in "${sing_tun_patch_dir}"/*.patch; do
+	[[ -f "${patch_file}" ]] || continue
+	sing_tun_patch_files+=("${patch_file}")
+done
+if [[ "${#sing_tun_patch_files[@]}" -eq 0 ]]; then
+	echo "error: no sing-tun patches found in ${sing_tun_patch_dir}" >&2
+	exit 1
+fi
+for patch_file in "${sing_tun_patch_files[@]}"; do
+	apply_tree_patch "${patched_sing_tun_dir}" "${patch_file}" fuzzy
+done
+
+grep -Fq 'w.LinkEndpoint.Attach(nil)' \
+	"${patched_sing_tun_dir}/stack_gvisor_filter.go"
+grep -Fq 'func TestXDialFilterDetachStopsPacketReader(' \
+	"${patched_sing_tun_dir}/stack_gvisor_filter_xdial_test.go"
+
 patched_sslcon_dir="${staging_dir}/sslcon"
 cp -R "${sslcon_source_dir}" "${patched_sslcon_dir}"
 chmod -R u+w "${patched_sslcon_dir}"
@@ -543,13 +591,16 @@ GOWORK=off GOFLAGS= go mod edit \
 GOWORK=off GOFLAGS= go mod edit \
 	-modfile="${staging_dir}/xdial.mod" \
 	-replace="sslcon=${output_dir}/sslcon"
+GOWORK=off GOFLAGS= go mod edit \
+	-modfile="${staging_dir}/xdial.mod" \
+	-replace="${sing_tun_module_path}=${output_dir}/sing-tun"
 
 # gomobile overwrites GOFLAGS for each target architecture, so a -modfile
 # replacement is not inherited by the actual bind build. An explicit GOWORK
 # survives that boundary and makes the patched module the workspace module.
 (
 	cd "${staging_dir}"
-	GOWORK=off GOFLAGS= go work init ../.. ./tailscale ./sing-box ./sslcon
+	GOWORK=off GOFLAGS= go work init ../.. ./tailscale ./sing-box ./sing-tun ./sslcon
 	mv go.work xdial.work
 )
 write_input_manifest > "${staging_dir}/${input_manifest_name}"
@@ -573,6 +624,15 @@ resolved_sing_box_dir="$(
 )"
 if ! paths_equal "${resolved_sing_box_dir}" "${staging_dir}/sing-box"; then
 	echo "error: patched workspace resolved ${sing_box_module_path} to ${resolved_sing_box_dir}" >&2
+	exit 1
+fi
+resolved_sing_tun_dir="$(
+	cd "${repo_root}"
+	GOWORK="${staging_dir}/xdial.work" GOFLAGS= \
+		go list -m -f '{{.Dir}}' "${sing_tun_module_path}"
+)"
+if ! paths_equal "${resolved_sing_tun_dir}" "${staging_dir}/sing-tun"; then
+	echo "error: patched workspace resolved ${sing_tun_module_path} to ${resolved_sing_tun_dir}" >&2
 	exit 1
 fi
 resolved_sslcon_dir="$(
@@ -599,6 +659,7 @@ staging_dir=""
 
 echo "prepared patched ${module_path}@${expected_version}"
 echo "prepared patched ${sing_box_module_path}@${sing_box_expected_version}"
+echo "prepared patched ${sing_tun_module_path}@${sing_tun_expected_version}"
 echo "prepared patched sslcon from ${sslcon_source_dir}"
 echo "modfile: ${output_dir}/xdial.mod"
 echo "workfile: ${output_dir}/xdial.work"
