@@ -5,7 +5,7 @@ import java.util.regex.Pattern;
 
 /** Turns the core's sanitized cause chain into one readable sentence. Unknown causes are shown as they are. */
 final class FailureReason {
- private static final Pattern RULE=Pattern.compile("rule set \"([^\"]*)\" is unavailable");
+ private static final Pattern RULE=Pattern.compile("rule set \"((?:\\\\.|[^\"\\\\])*)\" is unavailable");
  private static final Pattern HOST=Pattern.compile("https?://([^/\\s\"]+)");
  private static final Pattern STATUS=Pattern.compile("\\bHTTP ([0-9]{3})\\b");
  private static final int MAX_UNKNOWN=160;
@@ -19,8 +19,11 @@ final class FailureReason {
   Matcher rule=RULE.matcher(detail);
   String cause=cause(detail,english);
   if(!rule.find())return cause;
-  return (english?"Rule set “"+rule.group(1)+"”: ":"规则「"+rule.group(1)+"」：")+cause;
+  return (english?"Rule set “"+name(rule)+"”: ":"规则「"+name(rule)+"」：")+cause;
  }
+
+ /** The core quotes names with Go's %q, which escapes quotes and backslashes. */
+ private static String name(Matcher rule){return rule.group(1).replaceAll("\\\\(.)","$1");}
 
  private static String cause(String detail,boolean english){
   Matcher found=HOST.matcher(detail);

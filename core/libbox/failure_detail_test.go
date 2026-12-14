@@ -36,3 +36,13 @@ func TestDescribeFailureMasksCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestDescribeFailureRedactsWholeURLWithQuotes(t *testing.T) {
+	quoted := &url.Error{Op: "Get", URL: `https://rules.example.com/rules/'/private-key?q=a"b c`, Err: errors.New("HTTP 404")}
+	for _, text := range []string{quoted.Error(), `fetch https://rules.example.com/rules/'/private-key: HTTP 404`, `fetch 'https://rules.example.com/private-key': HTTP 404`} {
+		got := DescribeFailure(text)
+		if strings.Contains(got, "private-key") || !strings.Contains(got, "https://rules.example.com") || !strings.Contains(got, "HTTP 404") {
+			t.Fatalf("redaction of %q = %q", text, got)
+		}
+	}
+}

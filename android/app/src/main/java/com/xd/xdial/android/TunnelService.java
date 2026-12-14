@@ -160,7 +160,7 @@ public final class TunnelService extends VpnService {
    noticeSession.begin();
    if(stopRequested){state="未连接";finish();return;}
    settingUp="tailscale-setup".equals(action);setupLine=settingUp?intent.getStringExtra("line"):"";tailscaleStatus="";setupMessage="";
-   synchronized(ProfileStore.class){active=true;}probeResult="";surveyResult="";lifecycle.requestConnection(true);state="等待可用网络";showNotice(Notice.WAITING);
+   synchronized(ProfileStore.class){active=true;}probeResult="";surveyResult="";failureDetail="";lifecycle.requestConnection(true);state="等待可用网络";showNotice(Notice.WAITING);
    if(profileImport!=null){importTimeout=()->{if(profileImport!=null){cancelPreparation();enqueue(()->{state="配置下载超时";finish();});}};mainHandler.postDelayed(importTimeout,35000);}
    surveyTick=worker.scheduleWithFixedDelay(this::surveyConnected,0,5,TimeUnit.SECONDS);
    acquireSystemNetwork();
@@ -415,9 +415,10 @@ public final class TunnelService extends VpnService {
  }
  private void attemptFailed(long epoch,HomeProblem.Kind kind,boolean retryable,String message,String detail){
   String headline=FailureReason.headline(detail);if(!headline.isEmpty())message=headline;
-  failureDetail=detail;android.util.Log.w("XDialFailure",message+(detail.isEmpty()?"":": "+detail));
+  failureDetail=detail;
   stopCore();
   if(stopRequested){state="未连接";finish();return;}
+  recordFailure(message,detail);
   if(retryable&&connectedNetwork==null&&!settingUp&&profileImport==null){
    if(!ConnectionOptions.enabled(this,ConnectionOptions.HANDOVER)){finishProblem(kind,message,detail);return;}
    if(tunnel!=null){try{tunnel.close();}catch(java.io.IOException ignored){}tunnel=null;}
@@ -454,7 +455,10 @@ public final class TunnelService extends VpnService {
    }
    if(SystemClock.elapsedRealtime()>=deadline){attemptFailed(epoch,HomeProblem.Kind.EXIT,true,"出口连接超时","");return;}
    state="正在验证出口连接";showNotice(Notice.VERIFYING);statusRefresh=worker.schedule(()->awaitReady(epoch,profile,systemDNS,deadline),1000,TimeUnit.MILLISECONDS);
-  }catch(Exception error){finishProblem(HomeProblem.Kind.EXIT,"出口未就绪，请检查 Tailscale 登录、授权和节点状态",describe(error));}
+  }catch(Exception error){
+   String reason="出口未就绪，请检查 Tailscale 登录、授权和节点状态",detail=describe(error);
+   recordFailure(reason,detail);finishProblem(HomeProblem.Kind.EXIT,reason,detail);
+  }
  }
  private void publishObservation(String value){if(!value.equals(homeObservation)){homeObservation=value;selectionRevision++;}}
  private void runningScenario(JSONObject profile,boolean liveSwitch){
@@ -643,10 +647,14 @@ public final class TunnelService extends VpnService {
  private static String describe(Exception error){
   String message=error.getMessage();return message==null?"":Libbox.describeFailure(message);
  }
+ /** Every failed attempt is recorded, including the ones that are retried. */
+ private static void recordFailure(String message,String detail){
+  android.util.Log.w("XDialFailure",message+(detail.isEmpty()?"":": "+detail));if(!detail.isEmpty())event(detail);
+ }
  private void finishProblem(HomeProblem.Kind kind,String message){finishProblem(kind,message,"");}
  private void finishProblem(HomeProblem.Kind kind,String message,String detail){
   if(noticeSession.end())ConnectionAlerts.disconnected(this,false);
-  if(!settingUp&&profileImport==null){homeProblem=new HomeProblem(kind,message,detail);event(kind.title);if(!detail.isEmpty())event(detail);}
+  if(!settingUp&&profileImport==null){homeProblem=new HomeProblem(kind,message,detail);event(kind.title);}
   state=message;finish();
  }
  private void finish(){showNotice(Notice.STOPPING);try{cleanup();}finally{removeNotification();stopSelf();}}
