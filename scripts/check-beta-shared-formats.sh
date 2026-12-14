@@ -16,7 +16,7 @@ set -euo pipefail
 
 shared_paths=(
 	# Dependency versions, and the local patches prepare-patched-go-mod.sh
-	# applies to sing-box, tailscale and sslcon.
+	# applies to sing-box, sing-tun, tailscale and sslcon.
 	go.mod
 	go.sum
 	third_party
