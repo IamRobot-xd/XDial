@@ -1507,6 +1507,42 @@ class CommitBoundSecurityTests(TestCase):
         with mock.patch.object(scan, "run_gh", side_effect=scan.CommandError("boom")):
             self.assertIsNone(scan.fetch_base_behind_by("xindong/XDial", base_sha=BASE_SHA, head_sha=SHA_A))
 
+    def test_sensitive_ci_rechecks_admin_membership_and_reviews_even_when_head_unchanged(self):
+        args = scan.build_parser().parse_args([
+            "--reviewer", "review-bot", "approve-fork-ci", "72", SHA_A, "--force-maintainer-approved",
+        ])
+        approval = _review(author="alice", state="APPROVED")
+        objection = _review(author="bob", state="CHANGES_REQUESTED")
+        admins = {"alice", "bob"}
+        for reviews, current_admins, allowed in [
+            ([approval], {"bob"}, False),
+            ([{**approval, "state": "DISMISSED"}], admins, False),
+            ([approval, objection], admins, False),
+            ([approval], admins, True),
+        ]:
+            with (
+                self.subTest(reviews=reviews, current_admins=current_admins),
+                mock.patch.object(scan, "load_local_config", return_value={}),
+                mock.patch.object(scan, "fetch_single_pr", side_effect=[
+                    _make_pr(reviews=[approval]), _make_pr(reviews=reviews),
+                ]),
+                mock.patch.object(scan, "fetch_maintainers", side_effect=[admins, current_admins]) as lookup,
+                mock.patch.object(scan, "fetch_commit_changed_files", return_value=(["scripts/build.sh"], False)),
+                mock.patch.object(scan, "fetch_action_required_runs", return_value={
+                    SHA_A: [{"head_sha": SHA_A, "id": 23}],
+                }),
+                mock.patch.object(scan, "run_gh") as run,
+                mock.patch.object(sys, "stdout", io.StringIO()),
+            ):
+                if allowed:
+                    scan.cmd_approve_fork_ci(args)
+                    run.assert_called_once()
+                else:
+                    with self.assertRaisesRegex(scan.CommandError, "sensitive CI"):
+                        scan.cmd_approve_fork_ci(args)
+                    run.assert_not_called()
+                self.assertEqual(lookup.call_count, 2)
+
     def test_cmd_approve_fork_ci_aborts_if_pr_head_changes_during_validation(self):
         pr_v1 = _make_pr(number=88, author="alice", author_association="MEMBER", head_sha=SHA_A)
         pr_v2 = _make_pr(number=88, author="alice", author_association="MEMBER", head_sha=SHA_B)

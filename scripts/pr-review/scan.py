@@ -2608,19 +2608,24 @@ def cmd_approve_fork_ci(args: argparse.Namespace) -> int:
         trusted_fork_authors=trusted_fork_authors,
         files_truncated=files_truncated,
     )
-    if not safe and args.force_maintainer_approved:
+
+    def require_live_approval(snapshot: dict[str, Any]) -> None:
         decision = maintainer_decision(
-            pr, maintainers=fetch_maintainers(args.repo),
+            snapshot, maintainers=fetch_maintainers(args.repo),
             reviewer=configured_reviewer(config, args.reviewer), require_manual=True,
         )
         if not decision.approved:
             raise CommandError("sensitive CI requires explicit repository admin approval on current head")
+
     if not safe and not args.force_maintainer_approved:
         raise CommandError(
             f"refusing automatic fork CI approval for PR #{args.pr_number}: {'; '.join(reasons)}"
         )
 
-    # Re-verify PR head/state right before approving workflow runs to close TOCTOU window.
+    if not safe:
+        require_live_approval(pr)
+
+    # The head can stay unchanged while an admin leaves or a review is withdrawn.
     pr_recheck = fetch_single_pr(args.repo, args.pr_number)
     recheck_sha = str(pr_recheck.get("headRefOid") or "").lower()
     if recheck_sha != live_sha:
@@ -2629,6 +2634,9 @@ def cmd_approve_fork_ci(args: argparse.Namespace) -> int:
         )
     if str(pr_recheck.get("state") or "").upper() != "OPEN" or pr_recheck.get("isDraft"):
         raise CommandError(f"PR #{args.pr_number} became closed or draft during validation; refusing CI approval")
+
+    if not safe:
+        require_live_approval(pr_recheck)
 
     runs = [
         r
