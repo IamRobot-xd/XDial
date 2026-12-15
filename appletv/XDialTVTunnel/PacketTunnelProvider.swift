@@ -39,6 +39,12 @@ private final class StopCompletionGate: @unchecked Sendable {
         self.completion = completion
     }
 
+    var isFinished: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return completion == nil
+    }
+
     @discardableResult
     func finish() -> Bool {
         lock.lock()
@@ -623,6 +629,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     self?.recordTimeline("app_update_recovery_marked")
                 }
                 self?.recordDiagnostic("stopping")
+                // 尽早落盘 engine_stats / stop_reason / stopping，避免后续引擎清理触发系统强杀时丢失停止证据。
+                self?.timeline?.flush()
                 os_log("stopTunnel: reason=%d", log: self?.log ?? .default,
                        type: .info, reason.rawValue)
                 #if os(iOS)
@@ -646,6 +654,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         timeline?.append(session: sessionID, source: .tunnel, stage: "tunnel.disconnect_notice",
                                          result: outcome == .failed ? .failed : (outcome == .disabled ? .notRun : .ok),
                                          detail: outcome.rawValue)
+                        timeline?.flush()
                         stopRecorded.leave()
                     }
                     return
@@ -662,15 +671,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             cleanupCompletion: { [weak self] in
                 self?.recordDiagnostic("stopped")
                 os_log("stopTunnel: cleanup done", log: self?.log ?? .default, type: .info)
-                stopRecorded.notify(queue: .global(qos: .utility)) { [timeline = self?.timeline] in
+                stopRecorded.notify(queue: .global(qos: .userInitiated)) { [timeline = self?.timeline] in
                     guard let timeline, !sessionID.isEmpty else { completion.finish(); return }
                     timeline.endActiveSession(sessionID) { _ = completion.finish() }
                 }
             }
         )
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10) { [weak self] in
-            if completion.finish() {
-                os_log("stopTunnel: cleanup timeout", log: self?.log ?? .default, type: .error)
+        // iOS 给 stopTunnel 的宽限期约 5 秒，超过会被系统直接 SIGKILL；
+        // 在 4 秒时先落盘超时证据并释放 completion，避免停在 stage=stopping 且丢失停止原因。
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard !completion.isFinished else { return }
+            self?.recordTimeline("stop_cleanup_timeout", result: .timeout)
+            os_log("stopTunnel: cleanup timeout", log: self?.log ?? .default, type: .error)
+            if let timeline = self?.timeline, !sessionID.isEmpty {
+                timeline.endActiveSession(sessionID) { _ = completion.finish() }
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.5) {
+                    _ = completion.finish()
+                }
+            } else {
+                _ = completion.finish()
             }
         }
     }

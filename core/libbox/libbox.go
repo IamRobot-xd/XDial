@@ -330,8 +330,15 @@ func (l *Libbox) SetDefaultInterface(name string, index int) {
 	l.mu.Lock()
 	platform := l.platform
 	tailscalePlatform := activeTailscalePlatform(l.activeTailscaleCapability)
+	anyConnect := l.activeAnyConnectCapability
+	if l.activeNetworkReadiness != nil {
+		anyConnect = nil
+	}
 	l.mu.Unlock()
 	platform.setDefaultInterface(name, index)
+	if anyConnect != nil {
+		anyConnect.observeUnderlay(platform.underlay(), nil)
+	}
 	if tailscalePlatform != nil && tailscalePlatform != platform {
 		tailscalePlatform.setDefaultInterface(name, index)
 	}
@@ -966,6 +973,7 @@ func raceLegacyOutboundAddresses(
 	}
 done:
 	probeErrors := make([]string, 0, started)
+	wrappedErrors := make([]error, 0, started)
 	for i := 0; i < started; i++ {
 		err := errs[i]
 		if err == nil {
@@ -973,10 +981,22 @@ done:
 		}
 		if err != nil {
 			probeErrors = append(probeErrors, err.Error())
+			wrappedErrors = append(wrappedErrors, err)
 		}
 	}
-	return "", fmt.Errorf("%s", strings.Join(probeErrors, "; "))
+	return "", &legacyProbeMultiError{
+		message: strings.Join(probeErrors, "; "),
+		errs:    wrappedErrors,
+	}
 }
+
+type legacyProbeMultiError struct {
+	message string
+	errs    []error
+}
+
+func (e *legacyProbeMultiError) Error() string   { return e.message }
+func (e *legacyProbeMultiError) Unwrap() []error { return e.errs }
 
 func familyProbeFailureCode(addressFamily string, endpointIndex int, code string) string {
 	return fmt.Sprintf("%s-endpoint-%d-%s", addressFamily, endpointIndex+1, code)
@@ -1233,6 +1253,13 @@ func fetchOutboundProbe(
 		)
 	}
 	defer conn.Close()
+	// Abort in-flight TLS handshakes or HTTP reads promptly on probe
+	// cancellation or Stop(), even for custom net.Conn implementations.
+	stopConn := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+		_ = conn.Close()
+	})
+	defer stopConn()
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.url, nil)
 	if err != nil {
@@ -1852,6 +1879,8 @@ func (l *Libbox) coldStart(
 			l.activeNetworkReadiness = firstLineNetworkGeneration(networkGenerations)
 			if l.activeNetworkReadiness != nil {
 				l.activeNetworkReadiness.install(runtimeGeneration, capability, tailscaleCapability)
+			} else if capability != nil {
+				capability.observeUnderlay(platform.underlay(), nil)
 			}
 			if tailscaleSpec != nil {
 				l.tailscaleRuntimeIdentity = tailscaleSpec.identity
@@ -2445,15 +2474,19 @@ func (l *Libbox) prepareSwitchContext(
 		if err == nil {
 			var ok bool
 			candidateAnyConnect, ok = pooled.(*anyConnectRuntimeCapability)
-			if !ok || (!candidateAnyConnect.available() && firstLineNetworkGeneration(networkGenerations) == nil) {
+			network := firstLineNetworkGeneration(networkGenerations)
+			if !ok || (!candidateAnyConnect.available() && network == nil && !(reusesAnyConnect && candidateAnyConnect.recovering())) {
 				err = fmt.Errorf("AnyConnect capability is unavailable")
 			} else if reusesAnyConnect && anyConnectLineID != "" {
 				reusedLineIDs = append(reusedLineIDs, anyConnectLineID)
 			}
 			if err == nil {
-				if network := firstLineNetworkGeneration(networkGenerations); network != nil {
+				if network != nil {
 					candidateAnyConnect.attachOwner(l, true)
 					candidateAnyConnect.observeNetwork(network.epoch, network.underlay, targetAnyConnectConfig)
+				} else {
+					candidateAnyConnect.attachOwner(l, false)
+					candidateAnyConnect.observeUnderlay(candidatePlatform.underlay(), targetAnyConnectConfig)
 				}
 			}
 		}
@@ -2576,7 +2609,9 @@ func (l *Libbox) prepareSwitchContext(
 			(!reusesAnyConnect ||
 				(l.activeAnyConnectCapability ==
 					candidateAnyConnect &&
-					(candidateAnyConnect.available() || firstLineNetworkGeneration(networkGenerations) != nil) &&
+					(candidateAnyConnect.available() ||
+						candidateAnyConnect.recovering() ||
+						firstLineNetworkGeneration(networkGenerations) != nil) &&
 					l.anyConnectRuntimeIdentity ==
 						anyConnectRuntimeIdentity &&
 					l.lineRuntimes.committedIs(
@@ -2789,18 +2824,34 @@ func (l *Libbox) ProbePreparedSwitchOutboundIP(
 	if probe == nil {
 		probe = probeOutboundAddress
 	}
+	anyConnect := candidate.anyConnectCapability
+	if outbound.Type() != typeVPN {
+		anyConnect = nil
+	}
 	l.switchCandidateUsers.Add(1)
 	l.mu.Unlock()
 	defer l.switchCandidateUsers.Done()
 	defer cancel()
 
-	address, probeErr := raceLegacyOutboundAddresses(
-		ctx,
-		outbound,
-		outboundAddressProbeEndpoints,
-		legacyAddressProbeStagger,
-		probe,
-	)
+	var address string
+	var probeErr error
+	if anyConnect != nil {
+		address, probeErr = l.probePreparedSwitchAnyConnectOutbound(
+			ctx,
+			candidate,
+			anyConnect,
+			outbound,
+			probe,
+		)
+	} else {
+		address, probeErr = raceLegacyOutboundAddresses(
+			ctx,
+			outbound,
+			outboundAddressProbeEndpoints,
+			legacyAddressProbeStagger,
+			probe,
+		)
+	}
 	if !l.preparedSwitchIsCurrent(candidate) {
 		return "", fmt.Errorf(
 			"switch candidate changed during outbound address probe",
@@ -2813,6 +2864,104 @@ func (l *Libbox) ProbePreparedSwitchOutboundIP(
 		)
 	}
 	return address, nil
+}
+
+// probePreparedSwitchAnyConnectOutbound aligns prepared-switch AnyConnect
+// verification on iOS/tvOS with the shared recovery owner: wait for any
+// in-flight local reconnect (or immediately replace a session whose carrier
+// interface vanished), bound the first probe so a half-open session cannot
+// exhaust the switch deadline, and recover+retry once on transient or
+// tunnel-DNS failure.
+func (l *Libbox) probePreparedSwitchAnyConnectOutbound(
+	ctx context.Context,
+	candidate *preparedBoxSwitch,
+	capability *anyConnectRuntimeCapability,
+	outbound adapter.Outbound,
+	probe addressProbeFunc,
+) (string, error) {
+	capability.attachOwner(l, false)
+	if err := capability.ensureTransport(ctx, false); err != nil {
+		return "", err
+	}
+	if !l.preparedSwitchIsCurrent(candidate) {
+		return "", fmt.Errorf("switch candidate changed during outbound address probe")
+	}
+	revision := capability.snapshot().revision
+	firstCtx := ctx
+	firstCancel := func() {}
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		budget := capability.switchProbeBudget(remaining)
+		if budget > 0 && budget < remaining {
+			firstCtx, firstCancel = context.WithTimeout(ctx, budget)
+		}
+	}
+	address, probeErr := raceLegacyOutboundAddresses(
+		firstCtx,
+		outbound,
+		outboundAddressProbeEndpoints,
+		legacyAddressProbeStagger,
+		probe,
+	)
+	firstTimedOut := firstCtx.Err() == context.DeadlineExceeded
+	firstCancel()
+	if probeErr == nil || ctx.Err() != nil || !l.preparedSwitchIsCurrent(candidate) {
+		return address, probeErr
+	}
+	if !shouldRecoverPreparedSwitchAnyConnectProbe(firstTimedOut, probeErr) {
+		return "", probeErr
+	}
+	if err := capability.ensureTransport(ctx, true, revision); err != nil {
+		return "", err
+	}
+	if ctx.Err() != nil || !l.preparedSwitchIsCurrent(candidate) {
+		return "", ctx.Err()
+	}
+	return raceLegacyOutboundAddresses(
+		ctx,
+		outbound,
+		outboundAddressProbeEndpoints,
+		legacyAddressProbeStagger,
+		probe,
+	)
+}
+
+func shouldRecoverPreparedSwitchAnyConnectProbe(firstTimedOut bool, err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if hasNonTransportProbeProof(err) {
+		return false
+	}
+	if firstTimedOut || errors.Is(err, errAnyConnectLineUnavailable) || recovery.IsTransient(err) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "line is reconnecting") ||
+		strings.Contains(lower, "tunnel dns failed")
+}
+
+func hasNonTransportProbeProof(err error) bool {
+	if err == nil {
+		return false
+	}
+	var multi *legacyProbeMultiError
+	if errors.As(err, &multi) {
+		for _, item := range multi.errs {
+			if hasNonTransportProbeProof(item) {
+				return true
+			}
+		}
+		return false
+	}
+	var probeErr *outboundAddressProbeError
+	if errors.As(err, &probeErr) {
+		if probeErr.code == "tls-failed" || probeErr.code == "invalid-address" ||
+			strings.HasPrefix(probeErr.code, "http-status-") {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *Libbox) preparedSwitchIsCurrent(
