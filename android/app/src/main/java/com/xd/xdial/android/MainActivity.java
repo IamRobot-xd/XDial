@@ -13,6 +13,7 @@ public final class MainActivity extends LocalizedActivity {
  private TextView diagnostics;
  private LinearLayout home,settings;
  private ConnectionAlertSettings alertSettings;
+ private AppUpdates updates;
  private ScrollView scroll;
  private LinearLayout settingsBar;
  private DialView dial;
@@ -155,7 +156,9 @@ public final class MainActivity extends LocalizedActivity {
   form.icon(help,t("隐私政策","Privacy policy"),R.drawable.settings_doc,false,openPolicy);
 
   String language=AppLanguage.choice(this);form.detail(help,t("语言","Language"),"system".equals(language)?t("跟随系统","System"):"en".equals(language)?"English":"简体中文",R.drawable.settings_globe,this::chooseLanguage);
-  try{android.content.pm.PackageInfo info=getPackageManager().getPackageInfo(getPackageName(),0);form.detail(help,t("版本","Version"),info.versionName+" ("+info.versionCode+")",R.drawable.settings_info,null);}catch(android.content.pm.PackageManager.NameNotFoundException ignored){}
+  try{android.content.pm.PackageInfo info=getPackageManager().getPackageInfo(getPackageName(),android.content.pm.PackageManager.GET_META_DATA);form.detail(help,t("版本","Version"),UpdateFeed.label(info),R.drawable.settings_info,null);}catch(android.content.pm.PackageManager.NameNotFoundException ignored){}
+  updates=AppUpdates.attach(this,form,help);
+  if(updates!=null && saved!=null)updates.restore(saved);
   form.foot(t("连接后可验证 DNS 和 HTTPS。系统 VPN 授权与通知由 Android 管理。","Connect to check DNS and HTTPS. Android manages VPN permission and notifications."));
   LinearLayout maintenance=form.group("");
   removeVpn=form.icon(maintenance,t("移除系统 VPN 配置","Remove System VPN Profile"),R.drawable.account_remove,false,this::confirmVpnRemoval);
@@ -191,7 +194,16 @@ public final class MainActivity extends LocalizedActivity {
   }});
  }
  @Override public void onBackPressed(){if(settings.getVisibility()==View.VISIBLE){showSettings(false);}else super.onBackPressed();}
- @Override protected void onSaveInstanceState(Bundle out){super.onSaveInstanceState(out);out.putBoolean("reviewingVpnRemoval",reviewingVpnRemoval);boolean opened=settings.getVisibility()==View.VISIBLE;out.putBoolean("settings",opened);out.putInt("homeOffset",opened?homeOffset:scroll.getScrollY());out.putInt("settingsOffset",opened?scroll.getScrollY():settingsOffset);out.putBoolean("expanded",expanded);}
+ @Override protected void onSaveInstanceState(Bundle out){
+  super.onSaveInstanceState(out);
+  if(updates!=null)updates.save(out);
+  out.putBoolean("reviewingVpnRemoval",reviewingVpnRemoval);
+  boolean opened=settings.getVisibility()==View.VISIBLE;
+  out.putBoolean("settings",opened);
+  out.putInt("homeOffset",opened?homeOffset:scroll.getScrollY());
+  out.putInt("settingsOffset",opened?scroll.getScrollY():settingsOffset);
+  out.putBoolean("expanded",expanded);
+ }
  private int dp(int value){return Math.round(value*getResources().getDisplayMetrics().density);}
  private String join(org.json.JSONArray values,String separator)throws Exception{
   StringBuilder result=new StringBuilder();for(int i=0;i<values.length();i++){if(i>0)result.append(separator);result.append(values.getString(i));}return result.toString();
@@ -348,7 +360,25 @@ public final class MainActivity extends LocalizedActivity {
   } catch(Exception ignored){requiredAccount="";homeAccounts.removeAllViews();settingsAccounts.removeAllViews();emptyNote.setText(t("场景暂不可用，请检查配置来源","Scenarios are unavailable. Check the configuration source."));emptyNote.setVisibility(View.VISIBLE);importCard.setVisibility(View.VISIBLE);cards.removeAllViews();scenarios.setVisibility(View.GONE);automatic.setEnabled(false);}
   finally{settingsAccountSection.setVisibility(settingsAccounts.getChildCount()==0?View.GONE:View.VISIBLE);refreshingSelection=false;}
  }
- @Override protected void onPostResume(){super.onPostResume();if(!connectOnLaunch){return;}connectOnLaunch=false;if(TunnelService.active||!requiredAccount.isEmpty()||VpnService.prepare(this)!=null){return;}try{if(MobileSelection.get(this).snapshot().getJSONArray("choices").length()>0)connect();}catch(Exception ignored){}}
  @Override protected void onResume() { super.onResume();boolean report=reviewingVpnRemoval;reviewingVpnRemoval=false;updateVpnRemoval(report); alertSettings.refresh(); refreshSelection(); handler.post(refresh); }
- @Override protected void onPause() { handler.removeCallbacks(refresh);traffic.reset(); super.onPause(); }
+ @Override protected void onNewIntent(Intent intent) {
+  super.onNewIntent(intent);
+  setIntent(intent);
+ }
+ @Override protected void onPostResume() {
+  super.onPostResume();
+  if(updates!=null)updates.resume();
+  if(!connectOnLaunch)return;
+  connectOnLaunch=false;
+  if(TunnelService.active||!requiredAccount.isEmpty()||VpnService.prepare(this)!=null)return;
+  try{if(MobileSelection.get(this).snapshot().getJSONArray("choices").length()>0)connect();}catch(Exception ignored){}
+ }
+ @Override protected void onDestroy() {
+  if(updates!=null)updates.close();
+  super.onDestroy();
+ }
+ @Override protected void onPause() {
+  if(updates!=null)updates.pause();
+  handler.removeCallbacks(refresh);traffic.reset();super.onPause();
+ }
 }
