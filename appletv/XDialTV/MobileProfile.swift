@@ -450,17 +450,30 @@ extension Subscription {
 }
 
 extension Profile {
-    /// 冷启动准备这个场景时可能用到的线路：默认出口、各条绑定的出口（不看规则是否启用，宁多勿少）、
-    /// 这些绑定里远程规则（含规则组内的条件）的下载线路，以及其中线路组的全部成员（含嵌套）。
-    func coldStartLineIDs(for scenario: Scenario) -> Set<String> {
-        let rules = Dictionary(ruleSets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var pending = [scenario.defaultLineID] + scenario.bindings.map(\.lineID)
-        func addFetchLines(_ rule: RuleSet) {
-            pending.append(rule.fetchLineID)
-            rule.conditions.forEach(addFetchLines)
+    /// 冷启动时实际生效的绑定，与 Go 运行时同一口径（effectiveActiveTargetIDs、ExpandRuleSetGroups、
+    /// materializeNERuleSets；普通规则的启用判断也与 referencedLineIDs 一致，而规则组还会检查所选条件，
+    /// referencedLineIDs 只看组开关）：规则不存在或已关闭的绑定不生效；规则组的
+    /// 绑定按所选条件展开，组和条件都开着的条件才生效。`rules` 是该绑定生效的匹配规则（组展开后的条件）。
+    func coldStartEffectiveBindings(for scenario: Scenario) -> [(binding: RuleBinding, rules: [RuleSet])] {
+        let catalog = Dictionary(ruleSets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return scenario.bindings.compactMap { binding in
+            guard let rule = catalog[binding.ruleSetID], rule.enabled else { return nil }
+            guard rule.type == "group" else { return (binding, [rule]) }
+            let selected = binding.conditionIDs.isEmpty
+                ? rule.conditions
+                : rule.conditions.filter { binding.conditionIDs.contains($0.id) }
+            let enabled = selected.filter(\.enabled)
+            return enabled.isEmpty ? nil : (binding, enabled)
         }
-        for binding in scenario.bindings {
-            if let rule = rules[binding.ruleSetID] { addFetchLines(rule) }
+    }
+
+    /// 冷启动准备这个场景时会用到的线路：默认出口、生效绑定的出口、生效远程规则的下载线路，
+    /// 以及其中线路组的全部成员（含嵌套）。只被已关闭规则引用的线路不在其中。
+    func coldStartLineIDs(for scenario: Scenario) -> Set<String> {
+        let effective = coldStartEffectiveBindings(for: scenario)
+        var pending = [scenario.defaultLineID] + effective.map(\.binding.lineID)
+        for (_, rules) in effective {
+            pending += rules.filter { $0.type == "url" }.map(\.fetchLineID)
         }
         let catalog = Dictionary(lines.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var needed: Set<String> = []
@@ -469,6 +482,12 @@ extension Profile {
             pending.append(contentsOf: line.groupMembers)
         }
         return needed
+    }
+
+    /// 冷启动准备这个场景时会用到的订阅：默认订阅和生效绑定的订阅。
+    func coldStartSubscriptionIDs(for scenario: Scenario) -> Set<String> {
+        Set(([scenario.defaultSubscriptionID] + coldStartEffectiveBindings(for: scenario).map(\.binding.subscriptionID))
+            .filter { !$0.isEmpty })
     }
 
     /// 场景冷启动的准备配置（启动包里的 preparation_profile）。它和启动包一起存进 App 与 VPN 扩展
@@ -481,7 +500,7 @@ extension Profile {
         scoped.activeScenarioID = scenarioID
         let lineIDs = coldStartLineIDs(for: scenario)
         scoped.lines = lines.map { lineIDs.contains($0.id) ? $0 : $0.withoutConnectionSecrets() }
-        let subscriptionIDs = Set([scenario.defaultSubscriptionID] + scenario.bindings.map(\.subscriptionID))
+        let subscriptionIDs = coldStartSubscriptionIDs(for: scenario)
         scoped.subscriptions = subscriptions.map {
             subscriptionIDs.contains($0.id) ? $0 : $0.withoutConnectionSecrets()
         }

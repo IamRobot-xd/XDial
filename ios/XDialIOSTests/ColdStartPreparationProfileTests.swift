@@ -285,4 +285,261 @@ final class ColdStartPreparationProfileTests: XCTestCase {
         XCTAssertEqual(stripped?.lines.first?.trojanPassword, "")
         XCTAssertEqual(stripped?.lines.first?.id, "n1")
     }
+
+    // MARK: - 已关闭规则（Dash 在 #142 批准时的后续建议）
+
+    /// 只被已关闭规则引用的线路、订阅、下载线路：它们的虚构凭据都不应进入冷启动准备配置。
+    private static let offOnlySecrets = [
+        "off-only-egress.fixture.invalid", "fixture-OFF-line-Q7",
+        "fixture-OFF-sub-tok-K5", "fixture-OFF-sub-node-P2",
+        "fixture-OFF-fetch-T6", "fixture-OFF-cond-Y1",
+    ]
+    /// 同时被开着的规则引用、或本场景冷启动要用的：必须原样保留。
+    private static let sharedLinePassword = "fixture-SHARED-line-W3"
+    private static let sharedSubToken = "fixture-SHARED-sub-tok-M8"
+    private static let sharedSubNodePassword = "fixture-SHARED-sub-node-R4"
+
+    private func trojan(_ id: String, server: String, password: String) -> Line {
+        Line(id: id, name: id, type: "trojan", trojanServer: server, trojanPassword: password)
+    }
+
+    /// 场景 A：默认出口和一条缺缓存的远程规则走 AnyConnect A；另有一组已关闭的规则，分别独占线路、
+    /// 订阅、下载线路，或与开着的规则共用线路、订阅；还有一个开着的规则组，所选条件已关闭。
+    private func makeRuleProfile() -> Profile {
+        var profile = Profile.bootstrap()
+        profile.lines += [
+            Line(id: "line-a", name: "A AnyConnect", type: "vpn",
+                 vpnServer: Self.aServer, vpnUsername: "fixture-a-user", vpnPassword: Self.aPassword),
+            trojan("line-off", server: "off-only-egress.fixture.invalid", password: "fixture-OFF-line-Q7"),
+            trojan("line-shared", server: "shared-egress.fixture.invalid", password: Self.sharedLinePassword),
+            trojan("line-fetch-off", server: "fetch-off.fixture.invalid", password: "fixture-OFF-fetch-T6"),
+            trojan("line-cond-off", server: "cond-off.fixture.invalid", password: "fixture-OFF-cond-Y1"),
+        ]
+        profile.subscriptions = [
+            Subscription(id: "sub-off", name: "Off", url: "https://sub.fixture.invalid/off?token=fixture-OFF-sub-tok-K5",
+                         lines: [trojan("sub-off-node", server: "sub-off-node.fixture.invalid", password: "fixture-OFF-sub-node-P2")]),
+            Subscription(id: "sub-shared", name: "Shared", url: "https://sub.fixture.invalid/shared?token=\(Self.sharedSubToken)",
+                         lines: [trojan("sub-shared-node", server: "sub-shared-node.fixture.invalid", password: Self.sharedSubNodePassword)]),
+        ]
+        func manual(_ id: String, enabled: Bool) -> RuleSet {
+            RuleSet(id: id, name: id, type: "manual", enabled: enabled, domains: ["\(id).fixture.invalid"])
+        }
+        profile.ruleSets += [
+            RuleSet(id: "a-remote", name: "A remote", type: "url",
+                    url: "https://rules.fixture.invalid/a.srs", format: "srs", fetchLineID: "line-a"),
+            manual("off-line", enabled: false),
+            manual("off-shared-line", enabled: false),
+            manual("on-shared-line", enabled: true),
+            manual("off-sub", enabled: false),
+            manual("off-shared-sub", enabled: false),
+            manual("on-shared-sub", enabled: true),
+            RuleSet(id: "off-remote", name: "Off remote", type: "url", enabled: false,
+                    url: "https://rules.fixture.invalid/off.srs", format: "srs", fetchLineID: "line-fetch-off"),
+            RuleSet(id: "group-cond-off", name: "Group", type: "group", conditions: [
+                RuleSet(id: "cond-off", name: "Cond", type: "manual", enabled: false, domains: ["cond.fixture.invalid"]),
+            ]),
+        ]
+        profile.scenarios = [
+            Scenario(id: "scenario-a", name: "A", bindings: [
+                RuleBinding(ruleSetID: "a-remote", lineID: "line-a"),
+                RuleBinding(ruleSetID: "off-line", lineID: "line-off"),
+                RuleBinding(ruleSetID: "off-shared-line", lineID: "line-shared"),
+                RuleBinding(ruleSetID: "on-shared-line", lineID: "line-shared"),
+                RuleBinding(ruleSetID: "off-sub", subscriptionID: "sub-off"),
+                RuleBinding(ruleSetID: "off-shared-sub", subscriptionID: "sub-shared"),
+                RuleBinding(ruleSetID: "on-shared-sub", subscriptionID: "sub-shared"),
+                RuleBinding(ruleSetID: "off-remote", lineID: "direct"),
+                RuleBinding(ruleSetID: "group-cond-off", lineID: "line-cond-off"),
+            ], defaultLineID: "line-a"),
+            Scenario(id: "home", name: "Home", defaultLineID: "direct"),
+        ]
+        profile.activeScenarioID = "scenario-a"
+        profile.ensureConnectivityTestConfiguration()
+        return profile
+    }
+
+    private func assertNoOffOnlySecret(_ data: Data, _ label: String, file: StaticString = #filePath, line: UInt = #line) {
+        let text = String(decoding: data, as: UTF8.self)
+        for secret in Self.offOnlySecrets {
+            XCTAssertFalse(text.contains(secret), "\(label) contains \(secret)", file: file, line: line)
+        }
+    }
+
+    /// 解码嵌套准备配置：已关闭规则独占的信息已清空，绑定与规则原样；共用与必要的连接信息都在，A 仍能准备。
+    private func assertDisabledRulePreparation(
+        _ envelope: OnDemandStartEnvelope, original: Profile, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        let raw = try XCTUnwrap(envelope.parameters["preparation_profile"], "A should defer to cold start", file: file, line: line)
+        assertNoOffOnlySecret(Data(raw.utf8), "preparation_profile", file: file, line: line)
+        let preparation = try JSONDecoder().decode(Profile.self, from: Data(raw.utf8))
+        XCTAssertEqual(preparation.activeScenarioID, "scenario-a", file: file, line: line)
+        // 原始绑定、规则（含已关闭的）不变。
+        XCTAssertEqual(preparation.scenarios, original.scenarios, file: file, line: line)
+        XCTAssertEqual(preparation.ruleSets, original.ruleSets, file: file, line: line)
+        func find(_ id: String) -> Line? { preparation.lines.first { $0.id == id } }
+        XCTAssertEqual(find("line-a")?.vpnPassword, Self.aPassword, file: file, line: line)
+        XCTAssertEqual(find("line-shared")?.trojanPassword, Self.sharedLinePassword, file: file, line: line)
+        for id in ["line-off", "line-fetch-off", "line-cond-off"] {
+            XCTAssertEqual(find(id)?.trojanServer, "", id, file: file, line: line)
+            XCTAssertEqual(find(id)?.trojanPassword, "", id, file: file, line: line)
+        }
+        let shared = preparation.subscriptions.first { $0.id == "sub-shared" }
+        XCTAssertTrue(shared?.url.contains(Self.sharedSubToken) == true, file: file, line: line)
+        XCTAssertEqual(shared?.lines.first?.trojanPassword, Self.sharedSubNodePassword, file: file, line: line)
+        let off = preparation.subscriptions.first { $0.id == "sub-off" }
+        XCTAssertEqual(off?.url, "", file: file, line: line)
+        XCTAssertEqual(off?.lines.first?.id, "sub-off-node", "structure kept", file: file, line: line)
+
+        let again = TunnelManager.generateStartSession(
+            profileJSON: raw, server: Self.aServer, basePath: basePath,
+            scenarioID: "scenario-a", scenarioName: "A", cachedOnly: true, deferCacheMiss: true
+        )
+        guard case .success(let session) = again else {
+            return XCTFail("scoped preparation profile no longer generates: \(again)", file: file, line: line)
+        }
+        XCTAssertNotNil(session.parameters["preparation_profile"], file: file, line: line)
+    }
+
+    /// A 为当前场景：系统设置主启动包。
+    func testCurrentScenarioPreparationExcludesLinesOnlyReferencedByDisabledRules() throws {
+        let app = makeApp()
+        let profile = makeRuleProfile()
+        let a = try envelope("scenario-a", in: profile, app: app)
+        var generation = TunnelManager.ScenarioCatalogGeneration()
+        generation.include(a, scenarioID: "scenario-a", heldScenarioID: "scenario-a")
+        let startup = try XCTUnwrap(generation.startupEnvelope)
+        XCTAssertTrue(generation.entries.isEmpty && generation.deferredStarts.isEmpty)
+
+        let package = try JSONEncoder().encode(startup)
+        assertNoOffOnlySecret(package, "system settings package")
+        try assertDisabledRulePreparation(try JSONDecoder().decode(OnDemandStartEnvelope.self, from: package), original: profile)
+    }
+
+    /// A 为候选场景（当前 home）：目录 deferred_starts 里 A 的条目。
+    func testCandidateDeferredEntryExcludesLinesOnlyReferencedByDisabledRules() throws {
+        let app = makeApp()
+        var profile = makeRuleProfile()
+        profile.activeScenarioID = "home"
+        let home = try envelope("home", in: profile, app: app)
+        let a = try envelope("scenario-a", in: profile, app: app)
+        var generation = TunnelManager.ScenarioCatalogGeneration()
+        generation.include(home, scenarioID: "home", heldScenarioID: "home")
+        generation.include(a, scenarioID: "scenario-a", heldScenarioID: "home")
+        let startup = try XCTUnwrap(generation.startupEnvelope)
+        // A 的 AnyConnect 账号此前已验证过（目录里原有 A 条目），凭据核对放行 A。
+        let credentials = SystemSettingsCatalogCredentials(
+            stored: startup, existingEntries: ["scenario-a": try JSONEncoder().encode(a)]
+        )
+        let admission = generation.admitted(by: credentials, inputCount: 2)
+        let catalogData = try JSONEncoder().encode(ScenarioSwitchCatalog(
+            policy: ScenarioAutoPolicy(enabled: true, wifiRules: [], regionScenarios: [:],
+                                       scenarioIDs: ["home", "scenario-a"]),
+            entries: admission.entries, deferredStarts: admission.deferredStarts
+        ))
+        assertNoOffOnlySecret(try JSONEncoder().encode(startup), "system settings package")
+        assertNoOffOnlySecret(catalogData, "scenario catalog")
+        let catalog = try JSONDecoder().decode(ScenarioSwitchCatalog.self, from: catalogData)
+        let entry = try XCTUnwrap(catalog.deferredStarts?["scenario-a"], "A keeps its cold-start entry")
+        assertNoOffOnlySecret(entry, "catalog entry scenario-a")
+        // A 没有 AnyConnect 账号变化，只是缺缓存：仍要下次再补。
+        XCTAssertTrue(admission.retryLater)
+        try assertDisabledRulePreparation(try JSONDecoder().decode(OnDemandStartEnvelope.self, from: entry), original: profile)
+    }
+
+    /// 收窄后生成的运行配置与完整 Profile 完全相同：已关闭规则独占的信息运行时本来就不用，
+    /// 共用线路、共用订阅仍完整进入配置。
+    func testScopedProfileWithDisabledRulesGeneratesTheSameConfig() throws {
+        var profile = makeRuleProfile()
+        profile.scenarios[0].bindings.removeAll { $0.ruleSetID == "a-remote" }
+        let full = String(decoding: try JSONEncoder().encode(profile), as: UTF8.self)
+        let scoped = try XCTUnwrap(TunnelManager.coldStartPreparationProfileJSON(full, scenarioID: "scenario-a"))
+        for secret in Self.offOnlySecrets { XCTAssertFalse(scoped.contains(secret), secret) }
+        func generate(_ json: String) -> TunnelManager.StartSession? {
+            let result = TunnelManager.generateStartSession(
+                profileJSON: json, server: Self.aServer, basePath: basePath,
+                scenarioID: "scenario-a", scenarioName: "A", cachedOnly: true
+            )
+            guard case .success(let session) = result else {
+                XCTFail("generation failed: \(result)")
+                return nil
+            }
+            return session
+        }
+        let fromFull = try XCTUnwrap(generate(full))
+        let fromScoped = try XCTUnwrap(generate(scoped))
+        XCTAssertNotEqual(fromFull.configJSON, "{}", "needs a ready config to compare")
+        XCTAssertTrue(fromFull.configJSON.contains("shared-egress.fixture.invalid"), "shared line is in the runtime config")
+        XCTAssertTrue(fromFull.configJSON.contains("sub-shared-node.fixture.invalid"), "shared subscription is in the runtime config")
+        XCTAssertEqual(fromScoped.configJSON, fromFull.configJSON)
+        XCTAssertEqual(fromScoped.parameters, fromFull.parameters)
+    }
+
+    /// 线路与订阅集合按运行时口径：已关闭规则独占的不算；与开着的规则共用、默认出口、开着的远程规则
+    /// 下载线路、生效出口的线路组成员仍在；规则组按所选条件和条件开关判断。
+    func testColdStartTargetsFollowRuntimeEnabledRules() {
+        var profile = Profile.bootstrap()
+        profile.lines += ["default", "off", "shared", "fetch-on", "fetch-off", "member", "sel-on", "sel-off", "grp-off",
+                          "missing-rule"].map { trojan($0, server: "\($0).fixture.invalid", password: "\($0)-pass") }
+        var group = Line(id: "line-group", name: "Group", type: "selector")
+        group.groupMembers = ["member"]
+        profile.lines.append(group)
+        func manual(_ id: String, enabled: Bool = true) -> RuleSet {
+            RuleSet(id: id, name: id, type: "manual", enabled: enabled, domains: ["\(id).fixture.invalid"])
+        }
+        profile.ruleSets += [
+            manual("r-off", enabled: false), manual("r-off-shared", enabled: false), manual("r-on-shared"),
+            RuleSet(id: "u-on", name: "u-on", type: "url", url: "https://rules.fixture.invalid/on.srs", fetchLineID: "fetch-on"),
+            RuleSet(id: "u-off", name: "u-off", type: "url", enabled: false,
+                    url: "https://rules.fixture.invalid/off.srs", fetchLineID: "fetch-off"),
+            manual("r-member-off", enabled: false), manual("r-group-line"),
+            RuleSet(id: "g-select", name: "g", type: "group", conditions: [
+                manual("c-on"),
+                RuleSet(id: "c-off", name: "c-off", type: "url", enabled: false,
+                        url: "https://rules.fixture.invalid/c.srs", fetchLineID: "fetch-off"),
+            ]),
+            RuleSet(id: "g-select-off", name: "g2", type: "group", conditions: [manual("c2-on"), manual("c2-off", enabled: false)]),
+            RuleSet(id: "g-disabled", name: "g3", type: "group", enabled: false, conditions: [manual("c3-on")]),
+        ]
+        profile.subscriptions = ["sub-off", "sub-shared", "sub-default"].map {
+            Subscription(id: $0, name: $0, url: "https://sub.fixture.invalid/\($0)")
+        }
+        profile.ruleSets += [manual("s-off", enabled: false), manual("s-off-shared", enabled: false), manual("s-on-shared")]
+        let scenario = Scenario(id: "s", name: "S", bindings: [
+            RuleBinding(ruleSetID: "r-off", lineID: "off"),
+            RuleBinding(ruleSetID: "r-off-shared", lineID: "shared"),
+            RuleBinding(ruleSetID: "r-on-shared", lineID: "shared"),
+            RuleBinding(ruleSetID: "u-on", lineID: "direct"),
+            RuleBinding(ruleSetID: "u-off", lineID: "direct"),
+            RuleBinding(ruleSetID: "r-member-off", lineID: "member"),
+            RuleBinding(ruleSetID: "r-group-line", lineID: "line-group"),
+            RuleBinding(ruleSetID: "g-select", lineID: "sel-on", conditionIDs: ["c-on", "c-off"]),
+            RuleBinding(ruleSetID: "g-select-off", lineID: "sel-off", conditionIDs: ["c2-off"]),
+            RuleBinding(ruleSetID: "g-disabled", lineID: "grp-off"),
+            RuleBinding(ruleSetID: "no-such-rule", lineID: "missing-rule"),
+            RuleBinding(ruleSetID: "s-off", subscriptionID: "sub-off"),
+            RuleBinding(ruleSetID: "s-off-shared", subscriptionID: "sub-shared"),
+            RuleBinding(ruleSetID: "s-on-shared", subscriptionID: "sub-shared"),
+        ], defaultLineID: "default", defaultSubscriptionID: "sub-default")
+        profile.scenarios = [scenario]
+        profile.activeScenarioID = "s"
+
+        // 普通规则与 referencedLineIDs 一致（它不含下载线路），再加上开着的远程规则的下载线路。
+        let runtime = profile.referencedLineIDs(in: scenario)
+        let lineIDs = profile.coldStartLineIDs(for: scenario)
+        XCTAssertEqual(lineIDs, ["default", "shared", "direct", "fetch-on", "line-group", "member", "sel-on"])
+        // Swift 的 referencedLineIDs 只看规则组开关、不看条件开关，所以多出 sel-off；订阅绑定的空线路 ID 不算。
+        XCTAssertEqual(runtime.subtracting(lineIDs), ["sel-off", ""])
+        XCTAssertEqual(profile.coldStartSubscriptionIDs(for: scenario), ["sub-default", "sub-shared"])
+
+        let scoped = profile.coldStartPreparationProfile(for: "s")
+        for id in ["off", "fetch-off", "sel-off", "grp-off", "missing-rule"] {
+            XCTAssertEqual(scoped?.lines.first { $0.id == id }?.trojanPassword, "", id)
+        }
+        for id in ["default", "shared", "fetch-on", "member", "sel-on"] {
+            XCTAssertEqual(scoped?.lines.first { $0.id == id }?.trojanPassword, "\(id)-pass", id)
+        }
+        XCTAssertEqual(scoped?.subscriptions.first { $0.id == "sub-off" }?.url, "")
+        XCTAssertEqual(scoped?.subscriptions.first { $0.id == "sub-shared" }?.url, "https://sub.fixture.invalid/sub-shared")
+        XCTAssertEqual(scoped?.scenarios, profile.scenarios, "bindings are kept as configured")
+    }
 }
