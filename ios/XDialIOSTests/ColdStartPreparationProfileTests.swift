@@ -523,7 +523,7 @@ final class ColdStartPreparationProfileTests: XCTestCase {
         profile.scenarios = [scenario]
         profile.activeScenarioID = "s"
 
-        // 与运行时 referencedLineIDs 一致（它不含下载线路），再加上开着的远程规则的下载线路。
+        // 普通规则与 referencedLineIDs 一致（它不含下载线路），再加上开着的远程规则的下载线路。
         let runtime = profile.referencedLineIDs(in: scenario)
         let lineIDs = profile.coldStartLineIDs(for: scenario)
         XCTAssertEqual(lineIDs, ["default", "shared", "direct", "fetch-on", "line-group", "member", "sel-on"])

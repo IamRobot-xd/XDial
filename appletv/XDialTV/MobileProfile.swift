@@ -451,7 +451,8 @@ extension Subscription {
 
 extension Profile {
     /// 冷启动时实际生效的绑定，与 Go 运行时同一口径（effectiveActiveTargetIDs、ExpandRuleSetGroups、
-    /// materializeNERuleSets，也与 referencedLineIDs 一致）：规则不存在或已关闭的绑定不生效；规则组的
+    /// materializeNERuleSets；普通规则的启用判断也与 referencedLineIDs 一致，而规则组还会检查所选条件，
+    /// referencedLineIDs 只看组开关）：规则不存在或已关闭的绑定不生效；规则组的
     /// 绑定按所选条件展开，组和条件都开着的条件才生效。`rules` 是该绑定生效的匹配规则（组展开后的条件）。
     func coldStartEffectiveBindings(for scenario: Scenario) -> [(binding: RuleBinding, rules: [RuleSet])] {
         let catalog = Dictionary(ruleSets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
