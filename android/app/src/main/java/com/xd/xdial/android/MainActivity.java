@@ -125,7 +125,7 @@ public final class MainActivity extends LocalizedActivity {
   heroAccessory=new FrameLayout(this);
   heroAccessory.setMinimumHeight(dp(24));
   hero.addView(heroAccessory,new LinearLayout.LayoutParams(-1,dp(70)));
-  rate=new TextView(this);rate.setGravity(Gravity.CENTER);rate.setTypeface(android.graphics.Typeface.MONOSPACE);rate.setPadding(dp(16),0,dp(16),0);rate.setBackground(HomeCard.shape(dark?0xff344247:0xfffafcfc,dp(24)));rate.setVisibility(View.GONE);heroAccessory.addView(rate,new FrameLayout.LayoutParams(-2,dp(38),Gravity.CENTER));signIn=new Button(this);signIn.setAllCaps(false);signIn.setTextSize(17);signIn.setTypeface(android.graphics.Typeface.create("sans-serif-medium",0));signIn.setTextColor(getColor(R.color.home_card_surface));signIn.setStateListAnimator(null);signIn.setBackgroundTintList(null);signIn.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x33ffffff),HomeCard.shape(getColor(R.color.home_card_accent),dp(16)),null));signIn.setVisibility(View.GONE);signIn.setOnClickListener(view->{if(!requiredAccount.isEmpty())accountPage(requiredAccount);});heroAccessory.addView(signIn,new FrameLayout.LayoutParams(-1,dp(54),Gravity.CENTER));
+  rate=new TextView(this);rate.setGravity(Gravity.CENTER);rate.setTypeface(android.graphics.Typeface.MONOSPACE);rate.setPadding(dp(16),0,dp(16),0);rate.setBackground(HomeCard.shape(dark?0xff344247:0xfffafcfc,dp(24)));rate.setVisibility(View.GONE);heroAccessory.addView(rate,accessoryRow(-2,dp(38),dp(8)));signIn=new Button(this);signIn.setAllCaps(false);signIn.setTextSize(17);signIn.setTypeface(android.graphics.Typeface.create("sans-serif-medium",0));signIn.setTextColor(getColor(R.color.home_card_surface));signIn.setStateListAnimator(null);signIn.setBackgroundTintList(null);signIn.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x33ffffff),HomeCard.shape(getColor(R.color.home_card_accent),dp(16)),null));signIn.setVisibility(View.GONE);signIn.setOnClickListener(view->{if(!requiredAccount.isEmpty())accountPage(requiredAccount);});heroAccessory.addView(signIn,accessoryRow(-1,dp(54),dp(4)));
   problemCard=card(hero,t("连接问题  ›","Connection problem  ›"),()->{HomeProblem issue=TunnelService.homeProblem;if(issue!=null)new AlertDialog.Builder(this).setTitle(issue.title(this)).setMessage(issue.detail(this)).setNegativeButton(t("知道了","Got it"),(dialog,which)->{dismissedProblem=issue;renderHero();}).setPositiveButton(t("再试一次","Try again"),(dialog,which)->{if(!TunnelService.active)dial.performClick();}).show();});problemCard.setVisibility(View.GONE);
   LinearLayout routing=new LinearLayout(this);routing.setGravity(Gravity.CENTER_VERTICAL);LinearLayout.LayoutParams routeParams=new LinearLayout.LayoutParams(-1,-2);choices.addView(routing,routeParams);routing.addView(section(t("上网方式","Routing")),new LinearLayout.LayoutParams(0,-2,1));
   automatic=new Switch(this);automatic.setTextSize(14);automatic.setText(t("自动","Auto"));routing.addView(automatic);
@@ -183,6 +183,12 @@ public final class MainActivity extends LocalizedActivity {
   }).setNegativeButton(t("取消","Cancel"),null).show();
  }
  private int homeOffset,settingsOffset;
+ // Margins keep the speed and sign-in rows clear of the status text when the accessory wraps them.
+ private FrameLayout.LayoutParams accessoryRow(int width,int height,int gap){
+  FrameLayout.LayoutParams bounds=new FrameLayout.LayoutParams(width,height,Gravity.CENTER);
+  bounds.topMargin=gap;bounds.bottomMargin=gap;
+  return bounds;
+ }
  private void showSettings(boolean opened){
   if(opened==(settings.getVisibility()==View.VISIBLE))return;
   if(opened){homeOffset=scroll.getScrollY();}else settingsOffset=scroll.getScrollY();
