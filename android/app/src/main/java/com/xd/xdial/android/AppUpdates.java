@@ -169,7 +169,8 @@ final class AppUpdates {
     }
 
     private void later() {
-        prefs.edit().putString("laterDate", LocalDate.now().toString()).apply();
+        // The user may have opened this offer from a notification. Re-arm it for tomorrow.
+        prefs.edit().putString("laterDate", LocalDate.now().toString()).remove("notified").apply();
     }
 
     private void offer(UpdateFeed.Release release) {
@@ -180,7 +181,7 @@ final class AppUpdates {
                 .setMessage(body).setNegativeButton(t("稍后", "Later"), (d, which) -> later())
                 .setOnCancelListener(d -> later())
                 .setPositiveButton(t("下载更新", "Download"), (d, which) -> download(release)).show();
-        prefs.edit().putInt("shown", release.code).apply();
+        prefs.edit().putInt("shown", release.code).putString("shownDate", LocalDate.now().toString()).apply();
         UpdateJob.clear(activity);
     }
 

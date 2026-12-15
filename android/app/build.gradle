@@ -60,7 +60,11 @@ android {
  if (updateBase) {
   sourceSets.release.manifest.srcFile 'src/sideload/AndroidManifest.xml'
   buildTypes.release.manifestPlaceholders.xdialUpdateBase = updateBase
-  def displayBuild = providers.environmentVariable('XDIAL_ANDROID_DISPLAY_BUILD').getOrElse(requestedCode)
+  // scripts/build-android.py filters XDIAL_ANDROID_* before starting Gradle.
+  // Pass non-secret release metadata via ORG_GRADLE_PROJECT_xdialDisplayBuild
+  // and ORG_GRADLE_PROJECT_xdialUpdateNotes. Keep direct Gradle builds compatible.
+  def displayBuild = providers.gradleProperty('xdialDisplayBuild')
+    .orElse(providers.environmentVariable('XDIAL_ANDROID_DISPLAY_BUILD')).getOrElse(requestedCode)
   if (!(displayBuild ==~ /[1-9][0-9]{0,9}/) || displayBuild.toBigInteger() > 2147483647) {
    throw new GradleException('Invalid employee display build')
   }
@@ -106,7 +110,8 @@ androidComponents {
  onVariants(selector().all()) { variant ->
   variant.sources.assets?.addGeneratedSourceDirectory(embedPrivateSeed) { it.outputDir }
   if (updateBase && variant.buildType == 'release') {
-   def content = providers.environmentVariable('XDIAL_ANDROID_UPDATE_NOTES').orElse('')
+   def content = providers.gradleProperty('xdialUpdateNotes')
+     .orElse(providers.environmentVariable('XDIAL_ANDROID_UPDATE_NOTES')).orElse('')
    def embedNotes = tasks.register('embedUpdateNotes', EmbedUpdateNotes) { notes.set(content) }
    variant.sources.assets?.addGeneratedSourceDirectory(embedNotes) { it.outputDir }
   }

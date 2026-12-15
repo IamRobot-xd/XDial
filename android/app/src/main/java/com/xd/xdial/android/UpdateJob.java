@@ -29,12 +29,16 @@ public final class UpdateJob extends JobService {
 
     static void schedule(Context context) {
         JobScheduler scheduler = context.getSystemService(JobScheduler.class);
-        if (scheduler == null || scheduler.getPendingJob(ID) != null) return;
+        if (scheduler == null) return;
+        // Replace an existing non-persisted job when upgrading an older install.
+        JobInfo pending = scheduler.getPendingJob(ID);
+        if (pending != null && pending.isPersisted()) return;
         try {
             scheduler.schedule(new JobInfo.Builder(ID, new ComponentName(context, UpdateJob.class))
                     .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                    .setPeriodic(TimeUnit.HOURS.toMillis(12)).build());
-        } catch (IllegalStateException unavailable) {
+                    .setPeriodic(TimeUnit.HOURS.toMillis(12))
+                    .setPersisted(true).build());
+        } catch (IllegalStateException | SecurityException unavailable) {
             // Manual and foreground checks are independent of the job quota.
         }
     }
@@ -77,9 +81,9 @@ public final class UpdateJob extends JobService {
     private void notifyOnce(UpdateFeed.Release release) {
         NotificationManager manager = getSystemService(NotificationManager.class);
         SharedPreferences prefs = preferences(this);
-        if (!manager.areNotificationsEnabled() || UpdateReminder.snoozed(prefs.getString("laterDate", ""), LocalDate.now())
-                || prefs.getInt("notified", 0) >= release.code
-                || prefs.getInt("shown", 0) >= release.code) return;
+        if (!manager.areNotificationsEnabled() || !UpdateReminder.shouldNotify(release.code,
+                prefs.getInt("notified", 0), prefs.getInt("shown", 0), prefs.getString("shownDate", ""),
+                prefs.getString("laterDate", ""), LocalDate.now())) return;
         boolean english = AppLanguage.english(this);
         manager.createNotificationChannel(new NotificationChannel(CHANNEL,
                 english ? "App updates" : "应用更新", NotificationManager.IMPORTANCE_DEFAULT));

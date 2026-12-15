@@ -1,5 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
  <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+ <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
  <application>
   <meta-data android:name="xdial.updateBase" android:value="${xdialUpdateBase}"/>
   <meta-data android:name="xdial.displayBuild" android:value="${xdialDisplayBuild}"/>
