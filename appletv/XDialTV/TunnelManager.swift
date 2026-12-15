@@ -1592,6 +1592,7 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         if clearingCatalog, !systemOnDemandActive, onDemandSaveID == nil {
             scenarioCatalogBuildState.clear()
             ScenarioSwitchCatalogStore.clear()
+            completeCatalogRevision = nil
         }
         if hadPackage { recordTimeline("system_settings_start.revoked", detail: reason) }
     }
@@ -1605,6 +1606,24 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         }
         guard stored != candidate else { return true }
         return OnDemandStartEnvelopeStore.save(candidate, to: .systemSettings) == errSecSuccess
+    }
+
+    /// 手动断开前调用：系统设置启动包正是这次 App 连接保存的当前场景的包，场景目录也是这次连接
+    /// 按完整配置建好、之后没换过的。配置没改时两者断开后仍对应当前配置，原样留给系统开关冷启动，
+    /// 不必再重建一遍。
+    func systemSettingsStartMatchesRunningCatalog(activeScenarioID: String) -> Bool {
+        guard systemSettingsStartAllowed, manager?.connection.status == .connected,
+              case .available(let stored) = OnDemandStartEnvelopeStore.load(.systemSettings),
+              stored.parameters[ScenarioStartParameter.scenarioID] == activeScenarioID,
+              let session = pendingSystemSettingsStart.envelope(
+                  forRunningAppAttempt: SystemSettingsStartPolicy.runningAppStartAttemptID(
+                      defaults: UserDefaults(suiteName: kAppGroupIdentifier)
+                  )
+              ), session == stored,
+              let completeCatalogRevision,
+              case .available(let catalog) = ScenarioSwitchCatalogStore.load(),
+              catalog.revision == completeCatalogRevision else { return false }
+        return true
     }
 
     /// 没有开启系统接管时，系统设置开关用的是这份包：隧道没在运行，或最近一次正是从它启动的，
@@ -3253,6 +3272,20 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         let parameters: [String: String]
     }
 
+    #if os(iOS)
+    /// 把完整配置收窄成场景冷启动的准备配置（见 Profile.coldStartPreparationProfile）。解不开时返回 nil，
+    /// 调用方不能退回完整配置。
+    nonisolated static func coldStartPreparationProfileJSON(_ profileJSON: String, scenarioID: String) -> String? {
+        guard let data = profileJSON.data(using: .utf8),
+              let profile = try? JSONDecoder().decode(Profile.self, from: data),
+              let scoped = profile.coldStartPreparationProfile(
+                  for: scenarioID.isEmpty ? profile.activeScenarioID : scenarioID
+              ),
+              let encoded = try? JSONEncoder().encode(scoped) else { return nil }
+        return String(data: encoded, encoding: .utf8)
+    }
+    #endif
+
     /// 生成启动配置。iOS 另外取回线路运行身份，连接中的场景切换据此借用已连上的线路。
     nonisolated static func generateStartSession(
         profileJSON: String,
@@ -3275,8 +3308,13 @@ final class TunnelManager: ObservableObject, TunnelManaging {
             : LibboxGenerateNESessionResult(profileJSON, server, basePath)!
         if !result.message.isEmpty {
             if result.retryable && (!cachedOnly || deferCacheMiss) {
+                // 准备配置随启动包存进共享钥匙串：只留这个场景冷启动要用的线路和订阅的连接信息。
+                guard let preparationProfile = coldStartPreparationProfileJSON(profileJSON, scenarioID: scenarioID) else {
+                    return .failure(NSError(domain: "XDial", code: -5,
+                        userInfo: [NSLocalizedDescriptionKey: "连接配置无效"]))
+                }
                 return .success(StartSession(configJSON: "{}", parameters: [
-                    "preparation_profile": profileJSON,
+                    "preparation_profile": preparationProfile,
                     ScenarioStartParameter.scenarioID: scenarioID,
                     ScenarioStartParameter.scenarioName: scenarioName,
                 ]))
@@ -3570,6 +3608,8 @@ final class TunnelManager: ObservableObject, TunnelManaging {
     // MARK: - 场景目录与隧道内切换（iOS）
 
     private var scenarioCatalogBuildState = ScenarioCatalogBuildState()
+    /// 最近一次每个输入场景都生成了现成条目的目录修订号；之后目录只换了一部分或被清掉时为 nil。
+    private var completeCatalogRevision: String?
 
     func rebuildScenarioCatalog(
         inputs: [ScenarioCatalogInput],
@@ -3586,6 +3626,8 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         var startupEnvelope: OnDemandStartEnvelope?
         /// 有场景这次没生成、之后可能成功（缓存里缺资源、网络暂时不通）。
         var retryLater = false
+        /// 只靠系统设置启动包待命时，当前场景的 AnyConnect 账号与启动包不一致：目录没写，启动包要撤销。
+        var settingsAccountChanged = false
     }
 
     /// 系统冷启动可以在接管流量前补资源。运行中的隧道只接受能立即使用的场景。
@@ -3607,6 +3649,35 @@ final class TunnelManager: ObservableObject, TunnelManaging {
                 return
             }
             entries[scenarioID] = data
+        }
+
+        struct Admission: Equatable {
+            let entries: [String: Data]
+            let deferredStarts: [String: Data]
+            /// 被凭据规则拦下、这次不写入的场景数。
+            let withheld: Int
+            /// 有场景缺资源这次没生成现成条目、之后可能成功，待命刷新不能记为已备齐。
+            let retryLater: Bool
+        }
+
+        /// 只靠系统设置启动包待命时按凭据规则筛掉不能写入的条目（credentials 为 nil 时原样写入）。
+        /// 被拦下的场景要等用户在 App 里连接后才补得上，重试也没用，不算「下次再补」：
+        /// 包括缺规则缓存、先放进仅供冷启动条目的场景。其余没生成现成条目的场景
+        /// （缺缓存延后准备、当前场景待准备、生成失败）仍要下次再试。
+        func admitted(by credentials: SystemSettingsCatalogCredentials?, inputCount: Int) -> Admission {
+            guard let credentials else {
+                return Admission(entries: entries, deferredStarts: deferredStarts, withheld: 0,
+                                 retryLater: entries.count != inputCount)
+            }
+            let ready = entries.filter { credentials.admits(entry: $0.value, scenarioID: $0.key) }
+            let deferred = deferredStarts.filter { credentials.admits(entry: $0.value, scenarioID: $0.key) }
+            let withheldDeferred = deferredStarts.count - deferred.count
+            return Admission(
+                entries: ready,
+                deferredStarts: deferred,
+                withheld: entries.count - ready.count + withheldDeferred,
+                retryLater: entries.count + withheldDeferred != inputCount
+            )
         }
     }
 
@@ -3634,13 +3705,40 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         return session
     }
 
+    /// 目录里一个场景的启动包（也是系统冷启动用的主启动包）；生成不出时为 nil。
+    /// 缺资源时启动包只带收窄后的准备配置（见 generateStartSession）。
+    nonisolated static func catalogEnvelope(
+        for input: ScenarioCatalogInput,
+        basePath: String,
+        preparingUncached: Bool,
+        deferCacheMiss: Bool
+    ) -> OnDemandStartEnvelope? {
+        guard let session = catalogStartSession(
+            for: input, basePath: basePath, preparingUncached: preparingUncached, deferCacheMiss: deferCacheMiss
+        ) else { return nil }
+        var parameters = session.parameters
+        parameters["acceptance_plan"] = input.acceptancePlanJSON
+        parameters["allow_insecure"] = input.allowInsecure ? "true" : "false"
+        if let anyConnect = input.anyConnect {
+            parameters["server"] = anyConnect.server
+            parameters["username"] = anyConnect.username
+            parameters["password"] = anyConnect.password
+        }
+        return OnDemandStartEnvelope(
+            transport: input.anyConnect == nil ? "standalone" : "anyconnect",
+            parameters: parameters,
+            configJSON: session.configJSON
+        )
+    }
+
     private func buildScenarioCatalog(
         inputs: [ScenarioCatalogInput],
         policy: ScenarioAutoPolicy,
         keepingOthers: Bool,
         preparingUncached: Bool,
         deferCacheMiss: Bool = false,
-        heldScenarioID: String? = nil
+        heldScenarioID: String? = nil,
+        settingsCredentials: SystemSettingsCatalogCredentials? = nil
     ) async -> ScenarioCatalogBuild {
         let basePath = XDialIdentity.sharedWritableContainerURL(appGroup: kAppGroupIdentifier)?.path ?? ""
         guard !basePath.isEmpty, !inputs.isEmpty else { return ScenarioCatalogBuild() }
@@ -3657,26 +3755,13 @@ final class TunnelManager: ObservableObject, TunnelManaging {
                             appLog("scenario catalog: build cancelled")
                             break
                         }
-                        guard let session = Self.catalogStartSession(
+                        guard let envelope = Self.catalogEnvelope(
                             for: input, basePath: basePath, preparingUncached: preparingUncached,
                             deferCacheMiss: deferCacheMiss
                         ) else {
                             appLog("scenario catalog: skipped \(input.scenarioID), session unavailable")
                             continue
                         }
-                        var parameters = session.parameters
-                        parameters["acceptance_plan"] = input.acceptancePlanJSON
-                        parameters["allow_insecure"] = input.allowInsecure ? "true" : "false"
-                        if let anyConnect = input.anyConnect {
-                            parameters["server"] = anyConnect.server
-                            parameters["username"] = anyConnect.username
-                            parameters["password"] = anyConnect.password
-                        }
-                        let envelope = OnDemandStartEnvelope(
-                            transport: input.anyConnect == nil ? "standalone" : "anyconnect",
-                            parameters: parameters,
-                            configJSON: session.configJSON
-                        )
                         result.include(envelope, scenarioID: input.scenarioID, heldScenarioID: heldScenarioID)
                     }
                     continuation.resume(returning: result)
@@ -3685,12 +3770,24 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         } onCancel: {
             cancellation.cancel()
         }
-        let entries = generated.entries
+        // 写进共享钥匙串之前核对账号：其他场景没验证过的账号不写（见 ScenarioCatalogGeneration.admitted）。
+        let admission = generated.admitted(by: settingsCredentials, inputCount: inputs.count)
+        let entries = admission.entries
+        let deferredStarts = admission.deferredStarts
         // 缺少任一输入对应的启动包时，待命刷新不能把整个目录记为已备齐。
-        var build = ScenarioCatalogBuild(retryLater: entries.count != inputs.count)
+        var build = ScenarioCatalogBuild(retryLater: admission.retryLater)
         guard let policy = scenarioCatalogBuildState.policyForCompletion(buildID, cancelled: Task.isCancelled),
               heldScenarioID == nil || holdsSystemStartPackage || holdsSystemSettingsStartPackage,
-              !entries.isEmpty || generated.startupEnvelope != nil else { return build }
+              !generated.entries.isEmpty || generated.startupEnvelope != nil else { return build }
+        // 当前场景的账号变了：整份不写，撤销启动包。
+        if let settingsCredentials, let startup = generated.startupEnvelope,
+           !settingsCredentials.admitsHeldScenario(startup) {
+            build.settingsAccountChanged = true
+            return build
+        }
+        if admission.withheld > 0 {
+            appLog("scenario catalog: withheld \(admission.withheld) unverified AnyConnect scenario(s)")
+        }
         var merged = entries
         if keepingOthers, case .available(let existing) = ScenarioSwitchCatalogStore.load() {
             for (scenarioID, entry) in existing.entries
@@ -3700,12 +3797,15 @@ final class TunnelManager: ObservableObject, TunnelManaging {
                 merged[scenarioID] = entry
             }
         }
-        let catalog = ScenarioSwitchCatalog(policy: policy, entries: merged, deferredStarts: generated.deferredStarts)
+        let catalog = ScenarioSwitchCatalog(policy: policy, entries: merged, deferredStarts: deferredStarts)
         let status = ScenarioSwitchCatalogStore.save(catalog)
         guard status == errSecSuccess else {
             appLog("scenario catalog: save failed status=\(status)")
+            completeCatalogRevision = nil
             return build
         }
+        completeCatalogRevision = !keepingOthers && entries.count == inputs.count && deferredStarts.isEmpty
+            ? catalog.revision : nil
         appLog("scenario catalog: saved \(entries.count) scenario(s)")
         build.revision = catalog.revision
         build.startupEnvelope = generated.startupEnvelope
@@ -3727,8 +3827,13 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         guard holdsSystemStartPackage || holdsSystemSettingsStartPackage else { return false }
         let build = await buildScenarioCatalog(
             inputs: inputs, policy: policy, keepingOthers: false, preparingUncached: preparingUncached,
-            deferCacheMiss: deferCacheMiss, heldScenarioID: activeScenarioID
+            deferCacheMiss: deferCacheMiss, heldScenarioID: activeScenarioID,
+            settingsCredentials: systemSettingsCatalogCredentials()
         )
+        if build.settingsAccountChanged, !Task.isCancelled, holdsSystemSettingsStartPackage {
+            revokeSystemSettingsStart(reason: "account_changed", clearingCatalog: true)
+            return false
+        }
         guard !Task.isCancelled, build.revision != nil, let envelope = build.startupEnvelope else { return false }
         let onDemand = holdsSystemStartPackage
         if onDemand {
@@ -3746,6 +3851,18 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         appLog("TunnelManager.onDemand: start package refreshed\(build.retryLater ? " (partial)" : "")"
                + (systemSettings ? " system-settings" : ""))
         return !build.retryLater
+    }
+
+    /// 只有系统设置启动包在用（没有按需重连）时，目录里的 AnyConnect 账号按它核对。
+    /// 按需重连在用时沿用原规则：目录随按需启动包按当前配置生成。
+    private func systemSettingsCatalogCredentials() -> SystemSettingsCatalogCredentials? {
+        guard !holdsSystemStartPackage, holdsSystemSettingsStartPackage,
+              case .available(let stored) = OnDemandStartEnvelopeStore.load(.systemSettings) else { return nil }
+        var existing: [String: Data] = [:]
+        if case .available(let catalog) = ScenarioSwitchCatalogStore.load() {
+            existing = catalog.entries.merging(catalog.deferredStarts ?? [:]) { ready, _ in ready }
+        }
+        return SystemSettingsCatalogCredentials(stored: stored, existingEntries: existing)
     }
 
     /// 系统接管中、隧道没在运行，也没有手动连接在进行。
@@ -3911,12 +4028,22 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         let connection = manager?.connection
         #if os(iOS)
         startWiFiProbe = nil
-        // 用户断开后正在运行的扩展不再使用场景目录；下次连接会重建。保留了系统设置启动包时，
-        // App 随后按当前配置重建目录和启动包（见 refreshHeldStartPackages）。
-        // 手动断开只停掉按需重连，不撤销系统设置启动包。
+        // 用户断开后正在运行的扩展不再使用场景目录；下次连接会重建。
+        // 手动断开只停掉按需重连，不撤销系统设置启动包。保留着这份包时目录也留着：断开后马上从
+        // 系统开关冷启动仍能按 Wi-Fi、地点选场景；配置改过时 App 再按当前配置刷新两者
+        // （见 refreshHeldStartPackages），没改过就不重建。
+        let keepsCatalog: Bool
+        if systemSettingsStartAllowed, case .available = OnDemandStartEnvelopeStore.load(.systemSettings) {
+            keepsCatalog = true
+        } else {
+            keepsCatalog = false
+        }
         pendingSystemSettingsStart.clear()
         scenarioCatalogBuildState.clear()
-        ScenarioSwitchCatalogStore.clear()
+        if !keepsCatalog {
+            ScenarioSwitchCatalogStore.clear()
+            completeCatalogRevision = nil
+        }
         #endif
         stopAfterSuspendingOnDemand { [weak self] in
             connection?.stopVPNTunnel()

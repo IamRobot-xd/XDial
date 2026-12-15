@@ -375,6 +375,64 @@ enum SystemSettingsStartPolicy {
             && stage != "start_bundle_missing"
             && !OnDemandStartEnvelopeFailurePolicy.isTransient(stage: stage)
     }
+
+    /// 撤销了系统设置启动包后，场景目录是否一并清掉。按需启动包还在时目录归按需重连使用，保留；
+    /// 钥匙串暂时读不了时无法判断，也保留。
+    static func shouldClearCatalogAfterRevoke(onDemand: OnDemandStartEnvelopeStore.LoadResult) -> Bool {
+        if case .missing = onDemand { return true }
+        return false
+    }
+
+    /// 启动包里的 AnyConnect 账号（服务器、用户名、密码）；不是 AnyConnect 或缺项时为 nil。
+    static func anyConnectCredentials(of envelope: OnDemandStartEnvelope) -> [String: String]? {
+        guard envelope.transport == "anyconnect" else { return nil }
+        var credentials: [String: String] = [:]
+        for key in credentialKeys {
+            guard let value = envelope.parameters[key], !value.isEmpty else { return nil }
+            credentials[key] = value
+        }
+        return credentials
+    }
+}
+
+/// 只靠系统设置启动包待命（没有按需重连、隧道没在运行）时，场景目录里 AnyConnect 账号的核对规则。
+///
+/// 场景目录和启动包一样存在共享钥匙串里，系统开关冷启动后扩展会按 Wi-Fi、地点换用其中的场景。
+/// 断开后在 App 里改过、还没连接验证过的账号不能借这次刷新写进共享钥匙串：
+/// - 当前场景沿用 `mayRefresh`：账号必须与系统设置启动包一致，否则撤销启动包并清掉目录；
+/// - 其他场景的 AnyConnect 条目只收账号与启动包一致，或与目录里该场景原有条目一致（断开后没改过）的，
+///   其余这次不写入，等用户在 App 里连接后由运行中的目录补上。
+struct SystemSettingsCatalogCredentials: Sendable {
+    private let stored: OnDemandStartEnvelope
+    private let verified: [String: String]?
+    private let existing: [String: [String: String]]
+
+    /// existingEntries：目录里现有的条目（含仅供冷启动的条目），场景 ID → 启动包原文。
+    init(stored: OnDemandStartEnvelope, existingEntries: [String: Data]) {
+        self.stored = stored
+        verified = SystemSettingsStartPolicy.anyConnectCredentials(of: stored)
+        var existing: [String: [String: String]] = [:]
+        for (scenarioID, data) in existingEntries {
+            guard let envelope = try? JSONDecoder().decode(OnDemandStartEnvelope.self, from: data),
+                  let credentials = SystemSettingsStartPolicy.anyConnectCredentials(of: envelope) else { continue }
+            existing[scenarioID] = credentials
+        }
+        self.existing = existing
+    }
+
+    /// 当前场景（系统开关直接用它的包）的新包能否替换系统设置启动包。
+    func admitsHeldScenario(_ envelope: OnDemandStartEnvelope) -> Bool {
+        SystemSettingsStartPolicy.mayRefresh(stored: stored, with: envelope)
+    }
+
+    /// 目录条目能否写入。解不开的条目不写。
+    func admits(entry data: Data, scenarioID: String) -> Bool {
+        guard let envelope = try? JSONDecoder().decode(OnDemandStartEnvelope.self, from: data),
+              envelope.isValid else { return false }
+        guard envelope.transport == "anyconnect" else { return true }
+        guard let candidate = SystemSettingsStartPolicy.anyConnectCredentials(of: envelope) else { return false }
+        return candidate == verified || candidate == existing[scenarioID]
+    }
 }
 
 /// App 里发起的一次连接对应的待保存系统设置启动包。生成配置时记下，发出连接时绑定到

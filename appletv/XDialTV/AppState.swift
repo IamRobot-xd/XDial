@@ -275,6 +275,9 @@ protocol TunnelManaging: AnyObject {
     var holdsSystemSettingsStartPackage: Bool { get }
     /// 撤销系统设置启动包；clearingCatalog 时，系统接管没开的话一并删除场景目录。
     func revokeSystemSettingsStart(reason: String, clearingCatalog: Bool)
+    /// 手动断开前：系统设置启动包是这次 App 连接保存的 activeScenarioID 的包，场景目录也是这次连接
+    /// 完整建好的。是的话断开后两者原样保留，配置没改就不必重建。
+    func systemSettingsStartMatchesRunningCatalog(activeScenarioID: String) -> Bool
     #endif
     /// Tailscale 独立设置期间临时暂停系统接管。与用户开关不同，这个租约必须保留
     /// 已验收的安全启动包，并在系统偏好确认停用后才回调。
@@ -369,6 +372,7 @@ extension TunnelManaging {
     func setSystemSettingsStartAllowed(_ allowed: Bool) {}
     var holdsSystemSettingsStartPackage: Bool { false }
     func revokeSystemSettingsStart(reason: String, clearingCatalog: Bool) {}
+    func systemSettingsStartMatchesRunningCatalog(activeScenarioID: String) -> Bool { false }
     #endif
     func recheckDataPath() {}
     func setSystemOnDemandSuspendedForSetup(
@@ -753,6 +757,8 @@ final class AppState: ObservableObject {
         let scenarioIDs: [String]
     }
     private var preparedHeldStart: HeldStartIdentity?
+    /// 连接期间按运行中的配置完整建好的场景目录对应的配置；只换了一部分（隧道内切换）或断开后为 nil。
+    private var runningCatalogIdentity: HeldStartIdentity?
     private var heldStartRefresh: Task<Void, Never>?
     private var wifiVPNPolicyUpdate: Task<Void, Never>?
     var isArmingOnDemand: Bool { tunnelManager?.isArmingOnDemand == true }
@@ -1502,6 +1508,7 @@ final class AppState: ObservableObject {
         guard current == "disconnected" else { return }
         #if os(iOS)
         refreshOnDemandStandby()
+        runningCatalogIdentity = nil
         #endif
         cloudSync.scheduleSync(immediate: true, force: true)
         tailscaleAuthRefreshGeneration &+= 1
@@ -1746,8 +1753,12 @@ final class AppState: ObservableObject {
         if !persistenceRequiresRecovery { engine.lastError = nil }
         disconnectRequested = engine.status != "disconnected"
         #if os(iOS)
+        // 断开前确认：系统设置启动包和场景目录都是这次连接按当前配置备好的，就记为已备齐，
+        // 断开后不重建；否则照常在断开后按当前配置刷新。
+        let carriedHeldStart = heldStartCarriedOverFromRunningCatalog()
         invalidateTunnelScenarioRequests()
         resetHeldStartPackages()
+        preparedHeldStart = carriedHeldStart
         #endif
         autoReconnectTask?.cancel()
         autoReconnectTask = nil
@@ -3492,16 +3503,19 @@ extension AppState {
 
     /// 连接成功后，为可能被自动选中的场景生成启动包，交给 VPN 扩展备用。
     func refreshScenarioCatalog() {
+        runningCatalogIdentity = nil
         guard let tunnelManager, let snapshot = runningProfileSnapshot,
               let policy = scenarioPolicy(for: snapshot) else { return }
-        let inputs = scenarioCatalogIDs(base: snapshot, policy: policy).compactMap {
-            scenarioCatalogInput(for: $0, in: snapshot)
-        }
+        let ids = scenarioCatalogIDs(base: snapshot, policy: policy)
+        let inputs = ids.compactMap { scenarioCatalogInput(for: $0, in: snapshot) }
+        let identity = inputs.count == ids.count
+            ? runtimeProfileData(snapshot).map { HeldStartIdentity(profileData: $0, scenarioIDs: ids) } : nil
         scenarioCatalogTask?.cancel()
         scenarioCatalogTask = Task { @MainActor [weak self] in
-            _ = await tunnelManager.rebuildScenarioCatalog(inputs: inputs, policy: policy, keepingOthers: false)
+            let revision = await tunnelManager.rebuildScenarioCatalog(inputs: inputs, policy: policy, keepingOthers: false)
             guard !Task.isCancelled, let self else { return }
             self.scenarioCatalogTask = nil
+            self.runningCatalogIdentity = revision == nil ? nil : identity
             // 刚连上（含 App 冷启动时隧道已在运行、系统自动连回）：目录就绪后请扩展按当前网络判断一次。
             // 连接前 App 自己的判断可能没查到出口，或者网络在连接期间变了。
             if self.scenarioAutoPolicyProvider?(snapshot).enabled == true {
@@ -3663,6 +3677,17 @@ extension AppState {
         preparedHeldStart = nil
     }
 
+    /// 手动断开时，系统设置启动包和场景目录若都是这次连接按当前配置完整备好的，返回这份配置，
+    /// 断开后的待命刷新据此跳过重建；配置之后再改，身份对不上，照常刷新。
+    private func heldStartCarriedOverFromRunningCatalog() -> HeldStartIdentity? {
+        guard systemSettingsStartEnabled, !hasPendingRuntimeChanges, let tunnelManager,
+              let running = runningCatalogIdentity,
+              let policy = scenarioPolicy(for: profile), heldStartIdentity(for: policy) == running,
+              tunnelManager.systemSettingsStartMatchesRunningCatalog(activeScenarioID: profile.activeScenarioID)
+        else { return nil }
+        return running
+    }
+
     /// 关闭已连接时的场景切换失败提示，不影响当前连接。
     func dismissScenarioSwitchFailure() {
         let previous = scenarioSwitchFailure
@@ -3700,6 +3725,7 @@ extension AppState {
         let base = profile
         scenarioCatalogTask?.cancel()
         scenarioCatalogTask = nil
+        runningCatalogIdentity = nil
         // 先只生成目标场景，切完再按新配置补齐其他场景。
         var revision: String?
         if let target = scenarioCatalogInput(for: id, in: base) {
@@ -3807,7 +3833,8 @@ extension AppState {
         return Array(ids.prefix(ScenarioSwitchCatalog.maxEntries))
     }
 
-    private func scenarioCatalogInput(for scenarioID: String, in base: Profile) -> ScenarioCatalogInput? {
+    /// 为目录生成某个场景的输入（测试经它走生产路径）。
+    func scenarioCatalogInput(for scenarioID: String, in base: Profile) -> ScenarioCatalogInput? {
         guard let scenario = base.scenarios.first(where: { $0.id == scenarioID }),
               configurationIssues(for: scenario).isEmpty else { return nil }
         var candidate = base

@@ -409,3 +409,82 @@ extension Profile {
         )
     }
 }
+
+// MARK: - 冷启动准备配置
+
+extension Line {
+    /// 去掉连接这条线路要用的服务器、账号、密码、密钥和自定义参数，保留 ID、类型、启用状态、
+    /// 组成员等结构，场景引用和校验照常成立。
+    func withoutConnectionSecrets() -> Line {
+        var line = self
+        line.vpnServer = ""
+        line.vpnUsername = ""
+        line.vpnPassword = ""
+        line.trojanServer = ""
+        line.trojanPassword = ""
+        line.trojanSNI = ""
+        line.ssServer = ""
+        line.ssPassword = ""
+        line.vmessServer = ""
+        line.vmessUUID = ""
+        line.anytlsServer = ""
+        line.anytlsPassword = ""
+        line.anytlsSNI = ""
+        line.groupURL = ""
+        line.nativeOptions = nil
+        line.tailscaleExitNode = ""
+        return line
+    }
+}
+
+extension Subscription {
+    /// 去掉订阅地址和其中各条线路的连接信息，保留订阅本身的结构。
+    func withoutConnectionSecrets() -> Subscription {
+        var subscription = self
+        subscription.url = ""
+        subscription.geoIPRuleSetURLTemplate = ""
+        subscription.lines = subscription.lines.map { $0.withoutConnectionSecrets() }
+        for index in subscription.proxyGroups.indices { subscription.proxyGroups[index].url = "" }
+        return subscription
+    }
+}
+
+extension Profile {
+    /// 冷启动准备这个场景时可能用到的线路：默认出口、各条绑定的出口（不看规则是否启用，宁多勿少）、
+    /// 这些绑定里远程规则（含规则组内的条件）的下载线路，以及其中线路组的全部成员（含嵌套）。
+    func coldStartLineIDs(for scenario: Scenario) -> Set<String> {
+        let rules = Dictionary(ruleSets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var pending = [scenario.defaultLineID] + scenario.bindings.map(\.lineID)
+        func addFetchLines(_ rule: RuleSet) {
+            pending.append(rule.fetchLineID)
+            rule.conditions.forEach(addFetchLines)
+        }
+        for binding in scenario.bindings {
+            if let rule = rules[binding.ruleSetID] { addFetchLines(rule) }
+        }
+        let catalog = Dictionary(lines.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var needed: Set<String> = []
+        while let id = pending.popLast() {
+            guard !id.isEmpty, needed.insert(id).inserted, let line = catalog[id], line.isGroup else { continue }
+            pending.append(contentsOf: line.groupMembers)
+        }
+        return needed
+    }
+
+    /// 场景冷启动的准备配置（启动包里的 preparation_profile）。它和启动包一起存进 App 与 VPN 扩展
+    /// 共享的钥匙串，所以只保留这个场景冷启动要用的线路和订阅的连接信息：其他线路、订阅的服务器、
+    /// 账号、密码和密钥一律去掉，别的场景改过、还没验证的账号不会借这份配置写进共享钥匙串。
+    /// 结构（线路、规则、场景）原样保留，扩展冷启动按它生成的配置、下载的规则与完整配置相同。
+    func coldStartPreparationProfile(for scenarioID: String) -> Profile? {
+        guard let scenario = scenarios.first(where: { $0.id == scenarioID }) else { return nil }
+        var scoped = self
+        scoped.activeScenarioID = scenarioID
+        let lineIDs = coldStartLineIDs(for: scenario)
+        scoped.lines = lines.map { lineIDs.contains($0.id) ? $0 : $0.withoutConnectionSecrets() }
+        let subscriptionIDs = Set([scenario.defaultSubscriptionID] + scenario.bindings.map(\.subscriptionID))
+        scoped.subscriptions = subscriptions.map {
+            subscriptionIDs.contains($0.id) ? $0 : $0.withoutConnectionSecrets()
+        }
+        return scoped
+    }
+}

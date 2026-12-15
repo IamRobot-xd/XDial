@@ -64,6 +64,176 @@ final class SystemSettingsStartTests: XCTestCase {
         XCTAssertFalse(SystemSettingsStartPolicy.mayRefresh(stored: invalid, with: standalone()))
     }
 
+    private func entry(_ envelope: OnDemandStartEnvelope) throws -> Data {
+        try JSONEncoder().encode(envelope)
+    }
+
+    /// 只靠系统设置启动包待命时，目录里其他场景的 AnyConnect 账号只能是已经连接过的：
+    /// 与启动包一致，或与目录里该场景原有的条目一致（断开后没改过）。
+    func testSettingsCatalogOnlyAdmitsVerifiedAnyConnectAccounts() throws {
+        let stored = anyConnect(scenarioID: "home")
+        let officeBefore = OnDemandStartEnvelope(
+            transport: "anyconnect",
+            parameters: ["server": "office.example.com", "username": "staff", "password": "old", "scenario_id": "office"],
+            configJSON: "{\"route\":{}}"
+        )
+        let credentials = SystemSettingsCatalogCredentials(
+            stored: stored,
+            existingEntries: ["office": try entry(officeBefore), "direct": try entry(standalone())]
+        )
+
+        // 不需要账号的场景、与启动包同一个账号的场景照常写入。
+        XCTAssertTrue(credentials.admits(entry: try entry(standalone(scenarioID: "travel")), scenarioID: "travel"))
+        XCTAssertTrue(credentials.admits(entry: try entry(anyConnect(scenarioID: "lab")), scenarioID: "lab"))
+        // 其他场景的账号断开后没改过：保留。改规则不影响。
+        let officeRules = OnDemandStartEnvelope(
+            transport: "anyconnect", parameters: officeBefore.parameters, configJSON: "{\"route\":{\"final\":\"b\"}}"
+        )
+        XCTAssertTrue(credentials.admits(entry: try entry(officeRules), scenarioID: "office"))
+
+        // 断开后改了其他场景的密码：还没在 App 里连接验证过，不写进共享钥匙串。
+        var changed = officeBefore.parameters
+        changed["password"] = "new"
+        let officeChanged = OnDemandStartEnvelope(transport: "anyconnect", parameters: changed, configJSON: "{\"route\":{}}")
+        XCTAssertFalse(credentials.admits(entry: try entry(officeChanged), scenarioID: "office"))
+        // 原有条目属于另一个场景，不能借用；新出现的 AnyConnect 场景也不写。
+        XCTAssertFalse(credentials.admits(entry: try entry(officeBefore), scenarioID: "branch"))
+        // 原来不需要账号的场景改成需要账号。
+        XCTAssertFalse(credentials.admits(entry: try entry(anyConnect(password: "x", scenarioID: "direct")), scenarioID: "direct"))
+        // 缺项、解不开的条目不写。
+        let missingPassword = OnDemandStartEnvelope(
+            transport: "anyconnect", parameters: ["server": "gateway.example.com", "username": "tester"],
+            configJSON: "{\"route\":{}}"
+        )
+        XCTAssertFalse(credentials.admits(entry: try entry(missingPassword), scenarioID: "home"))
+        XCTAssertFalse(credentials.admits(entry: Data("not json".utf8), scenarioID: "home"))
+
+        // 当前场景沿用 mayRefresh：账号变了，整份不写、撤销启动包。
+        XCTAssertTrue(credentials.admitsHeldScenario(anyConnect(scenarioID: "home")))
+        XCTAssertTrue(credentials.admitsHeldScenario(standalone(scenarioID: "home")))
+        XCTAssertFalse(credentials.admitsHeldScenario(anyConnect(password: "changed", scenarioID: "home")))
+    }
+
+    /// 启动包没有 AnyConnect 账号（上次连的是不需要账号的场景）时，只有断开前目录里已有的账号可以沿用。
+    func testSettingsCatalogFromStandalonePackageOnlyKeepsExistingAccounts() throws {
+        let office = anyConnect(scenarioID: "office")
+        let credentials = SystemSettingsCatalogCredentials(
+            stored: standalone(scenarioID: "home"), existingEntries: ["office": try entry(office)]
+        )
+        XCTAssertTrue(credentials.admits(entry: try entry(office), scenarioID: "office"))
+        XCTAssertFalse(credentials.admits(entry: try entry(anyConnect(scenarioID: "lab")), scenarioID: "lab"))
+        XCTAssertFalse(credentials.admitsHeldScenario(anyConnect(scenarioID: "home")))
+
+        // 目录为空（例如撤销后清掉了）：任何没验证过的账号都不写。
+        let empty = SystemSettingsCatalogCredentials(stored: standalone(scenarioID: "home"), existingEntries: [:])
+        XCTAssertFalse(empty.admits(entry: try entry(office), scenarioID: "office"))
+        XCTAssertTrue(empty.admits(entry: try entry(standalone(scenarioID: "office")), scenarioID: "office"))
+    }
+
+    private func office(password: String, deferred: Bool) -> OnDemandStartEnvelope {
+        var parameters = ["server": "office.example.com", "username": "staff", "password": password, "scenario_id": "office"]
+        if deferred { parameters["preparation_profile"] = "{\"active_scenario_id\":\"office\"}" }
+        return OnDemandStartEnvelope(transport: "anyconnect", parameters: parameters,
+                                     configJSON: deferred ? "{}" : "{\"route\":{}}")
+    }
+
+    private func settingsCredentials() throws -> SystemSettingsCatalogCredentials {
+        SystemSettingsCatalogCredentials(
+            stored: anyConnect(scenarioID: "home"),
+            existingEntries: ["office": try entry(office(password: "old", deferred: false))]
+        )
+    }
+
+    /// Greptile #142：只保留系统设置启动包时，非当前 AnyConnect 场景改了账号又缺规则缓存，先进了
+    /// 仅供冷启动的条目，再被凭据规则拦下。它要等 App 连接后才补得上，不能算「缺资源下次再补」，
+    /// 否则待命刷新永远记不住结果，每次回到前台都重编、重写目录。
+    func testWithheldDeferredScenarioDoesNotKeepTheStandbyRefreshRetrying() throws {
+        var generation = TunnelManager.ScenarioCatalogGeneration()
+        generation.include(anyConnect(scenarioID: "home"), scenarioID: "home", heldScenarioID: "home")
+        generation.include(office(password: "new", deferred: true), scenarioID: "office", heldScenarioID: "home")
+        XCTAssertNotNil(generation.deferredStarts["office"])
+
+        let admission = generation.admitted(by: try settingsCredentials(), inputCount: 2)
+        XCTAssertEqual(Set(admission.entries.keys), ["home"])
+        XCTAssertTrue(admission.deferredStarts.isEmpty)
+        XCTAssertEqual(admission.withheld, 1)
+        XCTAssertFalse(admission.retryLater)
+
+        // 现成条目被拦下同样不算下次再补。
+        var ready = TunnelManager.ScenarioCatalogGeneration()
+        ready.include(anyConnect(scenarioID: "home"), scenarioID: "home", heldScenarioID: "home")
+        ready.include(office(password: "new", deferred: false), scenarioID: "office", heldScenarioID: "home")
+        let readyAdmission = ready.admitted(by: try settingsCredentials(), inputCount: 2)
+        XCTAssertEqual(readyAdmission.withheld, 1)
+        XCTAssertFalse(readyAdmission.retryLater)
+    }
+
+    /// 合法缺缓存的场景（账号没改、或不需要账号）单独存在，或与被拦下的场景并存时，仍要下次再试。
+    func testLegitimatelyUncachedScenariosStillRetryNextTime() throws {
+        // 账号没改、缺缓存：写进仅供冷启动的条目，下次再补。
+        var alone = TunnelManager.ScenarioCatalogGeneration()
+        alone.include(anyConnect(scenarioID: "home"), scenarioID: "home", heldScenarioID: "home")
+        alone.include(office(password: "old", deferred: true), scenarioID: "office", heldScenarioID: "home")
+        let aloneAdmission = alone.admitted(by: try settingsCredentials(), inputCount: 2)
+        XCTAssertEqual(Set(aloneAdmission.deferredStarts.keys), ["office"])
+        XCTAssertEqual(aloneAdmission.withheld, 0)
+        XCTAssertTrue(aloneAdmission.retryLater)
+
+        // 被拦下的场景与合法缺缓存的场景并存：拦下的不写，缺缓存的照常延后，整体仍要重试。
+        let lab = OnDemandStartEnvelope(
+            transport: "standalone",
+            parameters: ["scenario_id": "lab", "preparation_profile": "{\"active_scenario_id\":\"lab\"}"],
+            configJSON: "{}"
+        )
+        var mixed = TunnelManager.ScenarioCatalogGeneration()
+        mixed.include(anyConnect(scenarioID: "home"), scenarioID: "home", heldScenarioID: "home")
+        mixed.include(office(password: "new", deferred: true), scenarioID: "office", heldScenarioID: "home")
+        mixed.include(lab, scenarioID: "lab", heldScenarioID: "home")
+        let mixedAdmission = mixed.admitted(by: try settingsCredentials(), inputCount: 3)
+        XCTAssertEqual(Set(mixedAdmission.deferredStarts.keys), ["lab"])
+        XCTAssertEqual(mixedAdmission.withheld, 1)
+        XCTAssertTrue(mixedAdmission.retryLater)
+
+        // 当前场景自己缺缓存（只进主启动项）、或有场景没生成出来：仍要重试。
+        var heldUncached = TunnelManager.ScenarioCatalogGeneration()
+        heldUncached.include(office(password: "new", deferred: true), scenarioID: "office", heldScenarioID: "home")
+        let heldDeferred = OnDemandStartEnvelope(
+            transport: "anyconnect",
+            parameters: anyConnect(scenarioID: "home").parameters.merging(
+                ["preparation_profile": "{\"active_scenario_id\":\"home\"}"]) { _, new in new },
+            configJSON: "{}"
+        )
+        heldUncached.include(heldDeferred, scenarioID: "home", heldScenarioID: "home")
+        XCTAssertTrue(heldUncached.admitted(by: try settingsCredentials(), inputCount: 2).retryLater)
+        XCTAssertTrue(alone.admitted(by: try settingsCredentials(), inputCount: 3).retryLater)
+    }
+
+    /// 有按需启动包（credentials 为 nil）时沿用原规则：不过滤，账号改了的延后条目照常写入并下次再补。
+    func testOnDemandCatalogKeepsUnfilteredSemantics() throws {
+        var generation = TunnelManager.ScenarioCatalogGeneration()
+        generation.include(anyConnect(scenarioID: "home"), scenarioID: "home", heldScenarioID: "home")
+        generation.include(office(password: "new", deferred: true), scenarioID: "office", heldScenarioID: "home")
+        let admission = generation.admitted(by: nil, inputCount: 2)
+        XCTAssertEqual(Set(admission.deferredStarts.keys), ["office"])
+        XCTAssertEqual(admission.withheld, 0)
+        XCTAssertTrue(admission.retryLater)
+    }
+
+    /// 非临时失败撤销了系统设置启动包：没有按需启动包时清掉目录；按需重连还在用，或钥匙串读不了时保留。
+    func testRevokedSettingsPackageClearsCatalogOnlyWithoutOnDemandPackage() {
+        XCTAssertTrue(SystemSettingsStartPolicy.shouldClearCatalogAfterRevoke(onDemand: .missing))
+        XCTAssertFalse(SystemSettingsStartPolicy.shouldClearCatalogAfterRevoke(onDemand: .available(standalone())))
+        XCTAssertFalse(SystemSettingsStartPolicy.shouldClearCatalogAfterRevoke(onDemand: .unavailable(errSecInteractionNotAllowed)))
+        XCTAssertFalse(SystemSettingsStartPolicy.shouldClearCatalogAfterRevoke(onDemand: .corrupt))
+    }
+
+    func testAnyConnectCredentialsAreReadOnlyWhenComplete() {
+        XCTAssertEqual(SystemSettingsStartPolicy.anyConnectCredentials(of: anyConnect()),
+                       ["server": "gateway.example.com", "username": "tester", "password": "secret"])
+        XCTAssertNil(SystemSettingsStartPolicy.anyConnectCredentials(of: standalone()))
+        XCTAssertNil(SystemSettingsStartPolicy.anyConnectCredentials(of: anyConnect(password: "")))
+    }
+
     func testOnlyPermanentFailuresOfASystemSettingsStartRevokeThePackage() {
         XCTAssertTrue(SystemSettingsStartPolicy.shouldRevoke(
             afterFailureStage: "engine_failed", startSource: .systemSettings
