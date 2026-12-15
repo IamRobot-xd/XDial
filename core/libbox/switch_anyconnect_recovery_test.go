@@ -420,9 +420,10 @@ func TestProbePreparedSwitchAnyConnectRecoversWhenFirstProbeHitsReconnecting(t *
 }
 
 type blockingCancelProbeConn struct {
-	closed    chan struct{}
-	closeOnce sync.Once
-	deadline  atomic.Bool
+	closed     chan struct{}
+	closeOnce  sync.Once
+	expired    chan struct{}
+	expireOnce sync.Once
 }
 
 func (c *blockingCancelProbeConn) Read([]byte) (int, error) {
@@ -441,7 +442,7 @@ func (c *blockingCancelProbeConn) RemoteAddr() net.Addr {
 	return &net.TCPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 443}
 }
 func (c *blockingCancelProbeConn) SetDeadline(time.Time) error {
-	c.deadline.Store(true)
+	c.expireOnce.Do(func() { close(c.expired) })
 	return nil
 }
 func (c *blockingCancelProbeConn) SetReadDeadline(time.Time) error  { return nil }
@@ -457,7 +458,7 @@ func (o *blockingCancelProbeOutbound) DialContext(context.Context, string, M.Soc
 }
 
 func TestFetchOutboundProbeClosesConnImmediatelyOnContextCancel(t *testing.T) {
-	conn := &blockingCancelProbeConn{closed: make(chan struct{})}
+	conn := &blockingCancelProbeConn{closed: make(chan struct{}), expired: make(chan struct{})}
 	outbound := &blockingCancelProbeOutbound{conn: conn}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -484,7 +485,11 @@ func TestFetchOutboundProbeClosesConnImmediatelyOnContextCancel(t *testing.T) {
 	default:
 		t.Fatal("probe conn was not closed on cancellation")
 	}
-	if !conn.deadline.Load() {
+	// The TLS handshake closes the conn on cancellation by itself, so the probe can
+	// return before its own AfterFunc goroutine has expired the deadline.
+	select {
+	case <-conn.expired:
+	case <-time.After(time.Second):
 		t.Fatal("probe conn deadline was not cleared/expired on cancellation")
 	}
 }
