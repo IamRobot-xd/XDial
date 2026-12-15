@@ -668,13 +668,24 @@ enum ConnectionTimelineReport {
         return lines.joined(separator: "\n")
     }
 
+    static func formatOffset(milliseconds deltaMS: Int64) -> String {
+        let seconds = Double(deltaMS) / 1000
+        if seconds <= -0.05 {
+            return String(format: "%.1fs", seconds)
+        }
+        return String(format: "+%.1fs", max(0, seconds))
+    }
+
     static func renderEvent(_ event: ConnectionTimeline.Event, sessionStart: Int64) -> String {
-        let offset = Double(event.t - sessionStart) / 1000
-        var parts = [String(format: "+%.1fs", offset), event.src.rawValue.padding(toLength: 6, withPad: " ", startingAt: 0), event.stage]
+        var parts = [
+            formatOffset(milliseconds: event.t - sessionStart),
+            event.src.rawValue.padding(toLength: 6, withPad: " ", startingAt: 0),
+            event.stage,
+        ]
         if let result = event.result { parts.append(result.rawValue) }
         if let ms = event.ms { parts.append(String(format: "%.1fs", Double(ms) / 1000)) }
         if let count = event.occurrences, let last = event.lastAt {
-            parts.append(String(format: "×%d → +%.1fs", count, Double(last - sessionStart) / 1000))
+            parts.append("×\(count) → \(formatOffset(milliseconds: last - sessionStart))")
         }
         if let detail = event.detail { parts.append(detail) }
         return parts.joined(separator: " ")

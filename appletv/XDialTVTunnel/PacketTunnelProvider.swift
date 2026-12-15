@@ -39,6 +39,12 @@ private final class StopCompletionGate: @unchecked Sendable {
         self.completion = completion
     }
 
+    var isFinished: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return completion == nil
+    }
+
     @discardableResult
     func finish() -> Bool {
         lock.lock()
@@ -596,6 +602,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         diagnosticLock.lock()
         let sessionID = timelineSessionID
         diagnosticLock.unlock()
+        // iOS 给 stopTunnel 的宽限期约 5 秒，超过会被系统直接 SIGKILL；
+        // 在 4 秒时记录超时证据并释放 completion，避免停在 stage=stopping 且丢失停止原因。
+        // 兜底必须在读引擎统计和同步落盘之前注册：这些调用卡住时它仍要按时计时。
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard !completion.isFinished else { return }
+            self?.recordTimeline("stop_cleanup_timeout", result: .timeout)
+            os_log("stopTunnel: cleanup timeout", log: self?.log ?? .default, type: .error)
+            if let timeline = self?.timeline, !sessionID.isEmpty {
+                timeline.endActiveSession(sessionID) { _ = completion.finish() }
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.5) {
+                    _ = completion.finish()
+                }
+            } else {
+                _ = completion.finish()
+            }
+        }
         // 在摘除引擎前抓最后一份脱敏运行统计（仅计数与接口类型，不含域名/IP），
         // 避免用户先断开再导出「XDial 诊断」时丢失关键运行期证据。
         if let stats = captureFinalEngineDiagnostics() {
@@ -623,6 +645,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     self?.recordTimeline("app_update_recovery_marked")
                 }
                 self?.recordDiagnostic("stopping")
+                // 尽早落盘 engine_stats / stop_reason / stopping，避免后续引擎清理触发系统强杀时丢失停止证据。
+                self?.timeline?.flush()
                 os_log("stopTunnel: reason=%d", log: self?.log ?? .default,
                        type: .info, reason.rawValue)
                 #if os(iOS)
@@ -646,6 +670,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         timeline?.append(session: sessionID, source: .tunnel, stage: "tunnel.disconnect_notice",
                                          result: outcome == .failed ? .failed : (outcome == .disabled ? .notRun : .ok),
                                          detail: outcome.rawValue)
+                        timeline?.flush()
                         stopRecorded.leave()
                     }
                     return
@@ -662,17 +687,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             cleanupCompletion: { [weak self] in
                 self?.recordDiagnostic("stopped")
                 os_log("stopTunnel: cleanup done", log: self?.log ?? .default, type: .info)
-                stopRecorded.notify(queue: .global(qos: .utility)) { [timeline = self?.timeline] in
+                stopRecorded.notify(queue: .global(qos: .userInitiated)) { [timeline = self?.timeline] in
                     guard let timeline, !sessionID.isEmpty else { completion.finish(); return }
                     timeline.endActiveSession(sessionID) { _ = completion.finish() }
                 }
             }
         )
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10) { [weak self] in
-            if completion.finish() {
-                os_log("stopTunnel: cleanup timeout", log: self?.log ?? .default, type: .error)
-            }
-        }
     }
 
     // MARK: - 启动生命周期

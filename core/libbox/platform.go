@@ -739,3 +739,27 @@ func (p *xdPlatformInterface) diagnostics() platformDiagnostics {
 	}
 	return result
 }
+
+func (p *xdPlatformInterface) underlay() lineNetworkUnderlay {
+	p.mu.Lock()
+	defaultInterface := cloneInterface(p.defaultInterface)
+	networkInterfaces := cloneNetworkInterfaces(p.networkInterfaces)
+	p.mu.Unlock()
+	if defaultInterface == nil || defaultInterface.Name == "" || defaultInterface.Index <= 0 {
+		return lineNetworkUnderlay{}
+	}
+	var interfaces map[string]bool
+	if len(networkInterfaces) > 0 {
+		interfaces = make(map[string]bool, len(networkInterfaces))
+		for _, iface := range networkInterfaces {
+			if iface.Name == "" || iface.Index <= 0 {
+				return lineNetworkUnderlay{}
+			}
+			interfaces[lineNetworkInterfaceKey(iface.Index, iface.Name)] = true
+		}
+	}
+	return lineNetworkUnderlay{
+		defaultInterface: lineNetworkInterfaceKey(defaultInterface.Index, defaultInterface.Name),
+		interfaces:       interfaces,
+	}
+}

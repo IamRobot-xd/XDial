@@ -430,12 +430,17 @@ enum DataPathProbe {
         }
     }
 
+    /// Direct 的 1.0.0.1 探针主要用于触发 sing-box 路由计数；国内网络下直连
+    /// 1.0.0.1 常出现 TLS 阻断，限制在 3 秒内失败即可及时转入 223.5.5.5 复核。
+    static let directProbeTimeout: TimeInterval = 3
+    static let defaultProbeTimeout: TimeInterval = 12
+
     static func run(
         directLineEgressIP: String?,
         anyConnectLineEgressIP: String?,
         includeSplitTarget: Bool = true
     ) async -> Result {
-        async let directTrace = trace(directURL)
+        async let directTrace = trace(directURL, timeout: directProbeTimeout)
         async let hostnameOK = httpsCheck(probeRequest(hostnameURL))
         let anyConnect = includeSplitTarget
             ? await trace(currentURL)
@@ -460,12 +465,12 @@ enum DataPathProbe {
         var check: CheckRecord = .notRun
     }
 
-    private static func trace(_ url: URL) async -> TraceResult {
-        let session = URLSession(configuration: probeConfiguration())
+    private static func trace(_ url: URL, timeout: TimeInterval = defaultProbeTimeout) async -> TraceResult {
+        let session = URLSession(configuration: probeConfiguration(timeout: timeout))
         defer { session.invalidateAndCancel() }
         let startedAt = ProcessInfo.processInfo.systemUptime
         do {
-            let (data, response) = try await session.data(for: probeRequest(url))
+            let (data, response) = try await session.data(for: probeRequest(url, timeout: timeout))
             let http = response as? HTTPURLResponse
             let address = http.flatMap { (200..<300).contains($0.statusCode) ? parseTraceIPAddress(data) : nil }
             let check = CheckRecord(result: address == nil ? .http : .ok,
@@ -494,14 +499,17 @@ enum DataPathProbe {
     // A HEAD response (including 404) proves TLS reached this independent IP.
     // Only the router counters can say which Line carried the request.
     static func alternateHTTPSCheck() async -> CheckRecord {
-        var request = probeRequest(URL(string: "https://223.5.5.5/")!)
+        var request = probeRequest(URL(string: "https://223.5.5.5/")!, timeout: directProbeTimeout)
         request.httpMethod = "HEAD"
-        request.timeoutInterval = 3
-        return await httpsCheck(request, requireOriginalTarget: true)
+        return await httpsCheck(request, timeout: directProbeTimeout, requireOriginalTarget: true)
     }
 
-    private static func httpsCheck(_ request: URLRequest, requireOriginalTarget: Bool = false) async -> CheckRecord {
-        let session = URLSession(configuration: probeConfiguration())
+    private static func httpsCheck(
+        _ request: URLRequest,
+        timeout: TimeInterval = defaultProbeTimeout,
+        requireOriginalTarget: Bool = false
+    ) async -> CheckRecord {
+        let session = URLSession(configuration: probeConfiguration(timeout: timeout))
         defer { session.invalidateAndCancel() }
         let startedAt = ProcessInfo.processInfo.systemUptime
         do {
@@ -516,18 +524,18 @@ enum DataPathProbe {
         }
     }
 
-    private static func probeConfiguration() -> URLSessionConfiguration {
+    static func probeConfiguration(timeout: TimeInterval = defaultProbeTimeout) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.waitsForConnectivity = false
-        configuration.timeoutIntervalForRequest = 12
-        configuration.timeoutIntervalForResource = 15
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForResource = timeout < defaultProbeTimeout ? timeout : 15
         configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         return configuration
     }
 
-    private static func probeRequest(_ url: URL) -> URLRequest {
+    static func probeRequest(_ url: URL, timeout: TimeInterval = defaultProbeTimeout) -> URLRequest {
         var request = URLRequest(url: url)
-        request.timeoutInterval = 12
+        request.timeoutInterval = timeout
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         return request
     }
@@ -1331,6 +1339,20 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         }
     }
 
+    /// 连接中临时态（正在检测、切后台暂停、等待登录继续验收）离开 connected 后失去意义；
+    /// 真实自检结论或失败原因仍保留给诊断报告。
+    nonisolated static func isTransientDataPathSummary(_ summary: String?) -> Bool {
+        guard let text = summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return false }
+        let body = text.hasPrefix(dataPathDegradedPrefix)
+            ? String(text.dropFirst(dataPathDegradedPrefix.count))
+            : text
+        return body.hasPrefix("正在检测")
+            || body.contains("自检暂停；回到前台会自动重新检测")
+            || body.contains("正在重新执行完整连接验收")
+            || body.contains("隧道保持运行，登录后将自动重新验收")
+    }
+
     /// 连接离开 connected 时，补测状态随之作废；下次连上会做完整验收。
     private func resetDegradedRecheck() {
         engine?.lineProbeReadings = []
@@ -1341,6 +1363,9 @@ final class TunnelManager: ObservableObject, TunnelManaging {
         dataPathRecheckTask?.cancel()
         dataPathRecheckTask = nil
         engine?.dataPathRechecking = false
+        if Self.isTransientDataPathSummary(engine?.dataPathSummary) {
+            engine?.dataPathSummary = nil
+        }
     }
 
     /// 验收没通过（或到点、或因进后台暂停）但保留隧道：首页显示已连接并提示自检未通过，

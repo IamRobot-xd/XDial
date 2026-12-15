@@ -480,16 +480,11 @@ struct MobileSettingsView: View {
     }
 
     private var systemOnDemandStatusText: String {
-        switch app.systemOnDemandState {
-        case .disabled:
-            return app.tr("未启用", "Disabled")
-        case .pending:
-            return app.tr("等待系统接管", "Waiting for system reconnect")
-        case .active:
-            return app.tr("系统已启用", "Enabled by system")
-        case .failed(let message):
-            return systemOnDemandFailureText(message, isChinese: app.language == .zh)
-        }
+        MobileDiagnosticsService.systemOnDemandStatusText(
+            state: app.systemOnDemandState,
+            tunnelActiveOrBusy: app.hasActiveTunnel || app.isBusy,
+            isChinese: app.language == .zh
+        )
     }
 
     private var diagnosticReport: String {
