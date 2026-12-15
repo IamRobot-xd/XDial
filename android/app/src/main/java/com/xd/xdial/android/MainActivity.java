@@ -47,6 +47,7 @@ public final class MainActivity extends LocalizedActivity {
  private Chronometer duration; private TextView hint; private Button importCard;
  private final HomeTraffic traffic=new HomeTraffic();
  private TextView rate;
+ private FrameLayout heroAccessory;
  private boolean companySeed; private Button signIn,problemCard;
  private HomeProblem dismissedProblem;
  private TextView emptyNote;
@@ -100,6 +101,7 @@ public final class MainActivity extends LocalizedActivity {
   reviewingVpnRemoval=saved!=null&&saved.getBoolean("reviewingVpnRemoval");
   connectOnLaunch=saved==null&&Intent.ACTION_MAIN.equals(getIntent().getAction())&&getIntent().hasCategory(Intent.CATEGORY_LAUNCHER)&&ConnectionOptions.enabled(this,ConnectionOptions.OPEN);
   scroll=new ScrollView(this);scroll.setFillViewport(true);
+  scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
   LinearLayout layout = new LinearLayout(this); layout.setOrientation(1);layout.setPadding(dp(20),dp(20),dp(20),dp(24));scroll.addView(layout);
   LinearLayout screen=new LinearLayout(this);screen.setOrientation(LinearLayout.VERTICAL);settingsBar=new LinearLayout(this);settingsBar.setOrientation(LinearLayout.VERTICAL);settingsBar.setPaddingRelative(dp(16),0,dp(16),0);screen.addView(settingsBar);screen.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
   screen.setOnApplyWindowInsetsListener((view,insets)->{if(Build.VERSION.SDK_INT>=30){android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars());view.setPadding(bars.left,bars.top,bars.right,bars.bottom);}else{view.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());}return insets;});
@@ -120,7 +122,10 @@ public final class MainActivity extends LocalizedActivity {
    Intent consent = VpnService.prepare(this);
    if (consent != null) startActivityForResult(consent, 1); else connect();
   });
-  FrameLayout accessory=new FrameLayout(this);hero.addView(accessory,new LinearLayout.LayoutParams(-1,dp(70)));rate=new TextView(this);rate.setGravity(Gravity.CENTER);rate.setTypeface(android.graphics.Typeface.MONOSPACE);rate.setPadding(dp(16),0,dp(16),0);rate.setBackground(HomeCard.shape(dark?0xff344247:0xfffafcfc,dp(24)));rate.setVisibility(View.GONE);accessory.addView(rate,new FrameLayout.LayoutParams(-2,dp(38),Gravity.CENTER));signIn=new Button(this);signIn.setAllCaps(false);signIn.setTextSize(17);signIn.setTypeface(android.graphics.Typeface.create("sans-serif-medium",0));signIn.setTextColor(getColor(R.color.home_card_surface));signIn.setStateListAnimator(null);signIn.setBackgroundTintList(null);signIn.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x33ffffff),HomeCard.shape(getColor(R.color.home_card_accent),dp(16)),null));signIn.setVisibility(View.GONE);signIn.setOnClickListener(view->{if(!requiredAccount.isEmpty())accountPage(requiredAccount);});accessory.addView(signIn,new FrameLayout.LayoutParams(-1,dp(54),Gravity.CENTER));
+  heroAccessory=new FrameLayout(this);
+  heroAccessory.setMinimumHeight(dp(24));
+  hero.addView(heroAccessory,new LinearLayout.LayoutParams(-1,dp(70)));
+  rate=new TextView(this);rate.setGravity(Gravity.CENTER);rate.setTypeface(android.graphics.Typeface.MONOSPACE);rate.setPadding(dp(16),0,dp(16),0);rate.setBackground(HomeCard.shape(dark?0xff344247:0xfffafcfc,dp(24)));rate.setVisibility(View.GONE);heroAccessory.addView(rate,new FrameLayout.LayoutParams(-2,dp(38),Gravity.CENTER));signIn=new Button(this);signIn.setAllCaps(false);signIn.setTextSize(17);signIn.setTypeface(android.graphics.Typeface.create("sans-serif-medium",0));signIn.setTextColor(getColor(R.color.home_card_surface));signIn.setStateListAnimator(null);signIn.setBackgroundTintList(null);signIn.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x33ffffff),HomeCard.shape(getColor(R.color.home_card_accent),dp(16)),null));signIn.setVisibility(View.GONE);signIn.setOnClickListener(view->{if(!requiredAccount.isEmpty())accountPage(requiredAccount);});heroAccessory.addView(signIn,new FrameLayout.LayoutParams(-1,dp(54),Gravity.CENTER));
   problemCard=card(hero,t("连接问题  ›","Connection problem  ›"),()->{HomeProblem issue=TunnelService.homeProblem;if(issue!=null)new AlertDialog.Builder(this).setTitle(issue.title(this)).setMessage(issue.detail(this)).setNegativeButton(t("知道了","Got it"),(dialog,which)->{dismissedProblem=issue;renderHero();}).setPositiveButton(t("再试一次","Try again"),(dialog,which)->{if(!TunnelService.active)dial.performClick();}).show();});problemCard.setVisibility(View.GONE);
   LinearLayout routing=new LinearLayout(this);routing.setGravity(Gravity.CENTER_VERTICAL);LinearLayout.LayoutParams routeParams=new LinearLayout.LayoutParams(-1,-2);choices.addView(routing,routeParams);routing.addView(section(t("上网方式","Routing")),new LinearLayout.LayoutParams(0,-2,1));
   automatic=new Switch(this);automatic.setTextSize(14);automatic.setText(t("自动","Auto"));routing.addView(automatic);
@@ -358,7 +363,16 @@ public final class MainActivity extends LocalizedActivity {
     org.json.JSONObject scene=HomeCard.byId(profile.optJSONArray("scenarios"),id);if(!auto||expanded)HomeCard.add(cards,HomeCard.icon(scene,profile),name,(!auto&&selected?t("手动选择 · ","Manual selection · "):"")+HomeCard.summary(this,scene,profile),selected,false,()->{if(selected){return;}if(TunnelService.settingUp){Toast.makeText(this,t("请先结束账号设置","Finish account setup first."),Toast.LENGTH_SHORT).show();return;}if(TunnelService.active){new AlertDialog.Builder(this).setTitle(t("切换到「","Switch to “")+name+t("」？","”?" )).setMessage(t("新场景准备好后接手，正在进行的下载或通话可能会短暂中断。","The new routing takes over once ready. Downloads or calls in progress may be interrupted briefly.")).setNegativeButton(t("取消","Cancel"),null).setPositiveButton(t("切换","Switch"),(d,w)->startService(new Intent(this,TunnelService.class).setAction("switch-scenario").putExtra("scenario",id))).show();}else try{MobileSelection.get(this).select(id);refreshSelection();}catch(Exception error){Toast.makeText(this,t("无法保存场景，原配置保留","Could not save the scenario. Your configuration is unchanged."),Toast.LENGTH_LONG).show();}});}
    chosenScenario.setText(current);selectionNote.setText(autoReason(current));disclosureLabel.setText(expanded?t("收起场景","Hide scenarios"):t("展开场景 · 手动调整","Show scenarios · Adjust manually"));disclosureChevron.setText(expanded?"⌃":"⌄");scenarios.setContentDescription(t("当前选择","Current selection")+" · "+current+" · "+selectionNote.getText()+" · "+disclosureLabel.getText());scenarios.setVisibility(auto&&choices.length()>0?View.VISIBLE:View.GONE);
   } catch(Exception ignored){requiredAccount="";homeAccounts.removeAllViews();settingsAccounts.removeAllViews();emptyNote.setText(t("场景暂不可用，请检查配置来源","Scenarios are unavailable. Check the configuration source."));emptyNote.setVisibility(View.VISIBLE);importCard.setVisibility(View.VISIBLE);cards.removeAllViews();scenarios.setVisibility(View.GONE);automatic.setEnabled(false);}
-  finally{settingsAccountSection.setVisibility(settingsAccounts.getChildCount()==0?View.GONE:View.VISIBLE);refreshingSelection=false;}
+  finally {
+   settingsAccountSection.setVisibility(settingsAccounts.getChildCount()==0?View.GONE:View.VISIBLE);
+   ViewGroup.LayoutParams accessoryBounds = heroAccessory.getLayoutParams();
+   int height = automatic.isChecked() && !expanded ? ViewGroup.LayoutParams.WRAP_CONTENT : dp(70);
+   if(accessoryBounds.height != height){
+    accessoryBounds.height = height;
+    heroAccessory.setLayoutParams(accessoryBounds);
+   }
+   refreshingSelection=false;
+  }
  }
  @Override protected void onResume() { super.onResume();boolean report=reviewingVpnRemoval;reviewingVpnRemoval=false;updateVpnRemoval(report); alertSettings.refresh(); refreshSelection(); handler.post(refresh); }
  @Override protected void onNewIntent(Intent intent) {
