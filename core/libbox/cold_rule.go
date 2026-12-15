@@ -59,13 +59,16 @@ func fetchColdRule(parent context.Context, data []byte, line *config.Line, url s
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		vpn, err := owner.createAnyConnectRuntimeCapability(startVPNConfig(
+		vpn, err := owner.createAnyConnectRuntimeCapabilityContext(ctx, startVPNConfig(
 			line.VPNServer, ip, line.VPNUsername, line.VPNPassword, line.AllowInsecure,
 		))
 		if err != nil {
 			return nil, redactedFailure{"rule-set download AnyConnect connection failed", err}
 		}
 		defer vpn.stop()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		ctx = service.ContextWith[*anyConnectLineRuntime](ctx, vpn.line)
 	case config.LineTypeTailscale:
 		locks, err := acquireTailscaleStateLocks(string(data))

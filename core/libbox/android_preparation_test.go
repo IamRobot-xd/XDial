@@ -6,6 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -206,6 +209,45 @@ func TestAndroidColdRuleUsesBoundVPNAndReleasesLease(t *testing.T) {
 	result := l.PrepareAndroidConfigResult(raw, `["192.0.2.53"]`, root, resolver)
 	if result.Message != "" || calls != 2 || protector.fd != 0 {
 		t.Fatalf("warm rule attempted network: %s, calls=%d", result.Message, calls)
+	}
+}
+
+func TestAndroidColdRuleCancelStalledHandshake(t *testing.T) {
+	client := New(nil)
+	if err := client.SetSocketProtector(&testSocketProtector{}); err != nil {
+		t.Fatal(err)
+	}
+	stalled := make(chan struct{})
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+		_, _ = io.Copy(io.Discard, request.Body)
+		close(stalled)
+		<-request.Context().Done()
+	}))
+	defer gateway.Close()
+	defer gateway.CloseClientConnections()
+	profile := strings.Replace(vpnScenarioWithRemoteRule(), `"https://gateway.example.invalid"`, `"`+gateway.URL+`","allow_insecure":true`, 1)
+	root := t.TempDir()
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.PrepareAndroidConfig(profile, `["192.0.2.53"]`, root, nil)
+		done <- err
+	}()
+	select {
+	case <-stalled:
+	case err := <-done:
+		t.Fatalf("preparation exited before authentication: %v", err)
+	case <-time.After(5 * time.Second):
+		client.CancelPreparation()
+		t.Fatal("gateway never received authentication")
+	}
+	client.CancelPreparation()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || client.startPreparing || len(coldVPNLease) != 0 {
+			t.Fatalf("preparation did not release the temporary VPN: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel did not interrupt authentication")
 	}
 }
 
