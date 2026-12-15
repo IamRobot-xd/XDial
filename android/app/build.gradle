@@ -1,3 +1,7 @@
+import java.awt.RenderingHints
+import java.awt.image.BufferedImage
+import javax.imageio.ImageIO
+
 plugins { id 'com.android.application' }
 // Only a dedicated sideload build opts into the installer permission.
 def updateBase = providers.gradleProperty('xdialUpdateBase').getOrElse('')
@@ -8,6 +12,38 @@ if (updateBase) {
   throw new GradleException('Expected an HTTPS update directory without credentials, query or fragment')
  }
 }
+
+abstract class GenerateLauncherIcon extends DefaultTask {
+ @InputFile
+ @PathSensitive(PathSensitivity.NONE)
+ abstract RegularFileProperty getIosIcon()
+
+ @OutputDirectory
+ abstract DirectoryProperty getResourceDirectory()
+
+ @TaskAction
+ void generate() {
+  def source = ImageIO.read(iosIcon.get().asFile)
+  if (source == null) {
+   throw new GradleException("Cannot read the iOS app icon: ${iosIcon.get().asFile}")
+  }
+  // A 48 dp launcher icon is 192 px at xxxhdpi.
+  def icon = new BufferedImage(192, 192, BufferedImage.TYPE_INT_ARGB)
+  def graphics = icon.createGraphics()
+  try {
+   graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC)
+   graphics.drawImage(source, 0, 0, icon.width, icon.height, null)
+  } finally {
+   graphics.dispose()
+  }
+  def output = resourceDirectory.file('mipmap-xxxhdpi/ic_launcher.png').get().asFile
+  output.parentFile.mkdirs()
+  ImageIO.write(icon, 'png', output)
+ }
+}
+
+def iosIconFile = rootProject.layout.projectDirectory.file('../ios/XDialIOS/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png')
+
 def versionContract = new Properties()
 rootProject.file('version.properties').withInputStream { versionContract.load(it) }
 def requestedCode = providers.environmentVariable('XDIAL_ANDROID_VERSION_CODE').getOrElse(versionContract.versionCode)
@@ -76,6 +112,7 @@ android {
  defaultConfig {
   applicationId 'com.xd.xdial.android'
   manifestPlaceholders.xdialChannel = channel
+  manifestPlaceholders.xdialAppName = 'XDial'
   minSdk 26
   targetSdk 36
   versionCode requestedCode.toInteger()
@@ -91,7 +128,8 @@ android {
  }
  // Release stays unsigned in Gradle. The packaging tool signs a copy and
  // verifies its pinned certificate; passwords never enter Gradle's daemon.
- buildTypes { debug { applicationIdSuffix '.debug'; versionNameSuffix '-dev' } }
+ // Like macOS, Debug installs beside the release app, so its name must differ.
+ buildTypes { debug { applicationIdSuffix '.debug'; versionNameSuffix '-dev'; manifestPlaceholders.xdialAppName = 'XDial Debug' } }
 }
 // Plain text belongs to this APK, even if the feed advances while it is installing.
 abstract class EmbedUpdateNotes extends DefaultTask {
@@ -108,6 +146,10 @@ abstract class EmbedUpdateNotes extends DefaultTask {
 }
 androidComponents {
  onVariants(selector().all()) { variant ->
+  def launcherIcon = tasks.register("generate${variant.name.capitalize()}LauncherIcon", GenerateLauncherIcon) {
+   iosIcon.set(iosIconFile)
+  }
+  variant.sources.res.addGeneratedSourceDirectory(launcherIcon) { it.resourceDirectory }
   variant.sources.assets?.addGeneratedSourceDirectory(embedPrivateSeed) { it.outputDir }
   if (updateBase && variant.buildType == 'release') {
    def content = providers.gradleProperty('xdialUpdateNotes')
