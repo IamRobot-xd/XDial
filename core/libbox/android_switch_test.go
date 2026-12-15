@@ -28,7 +28,7 @@ func TestAndroidSwitchKeepsIngressAndDetachedCandidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := t.TempDir()
-	config, err := l.PrepareAndroidConfig(androidSwitchProfile, `["192.0.2.53"]`, base)
+	config, err := l.PrepareAndroidConfig(androidSwitchProfile, `["192.0.2.53"]`, base, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

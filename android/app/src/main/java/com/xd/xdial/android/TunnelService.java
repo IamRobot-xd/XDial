@@ -374,7 +374,8 @@ public final class TunnelService extends VpnService {
    if(settingUp){
     config=Libbox.generateAndroidTailscaleSetupConfig(profile,setupLine,systemDNS.toString(),getNoBackupFilesDir().getAbsolutePath());
    }else{
-    StartupResult prepared=core.prepareAndroidConfigResult(profile,systemDNS.toString(),getNoBackupFilesDir().getAbsolutePath());
+    sessionResolver=new VpnServerResolver(captured);
+    StartupResult prepared=core.prepareAndroidConfigResult(profile,systemDNS.toString(),getNoBackupFilesDir().getAbsolutePath(),sessionResolver);
     if(!prepared.getMessage().isEmpty()){attemptFailed(epoch,HomeProblem.Kind.PROFILE,prepared.getRetryable(),"准备配置失败",prepared.getDetail());return;}
     config=prepared.getValue();
    }
@@ -402,7 +403,6 @@ public final class TunnelService extends VpnService {
    setUnderlyingNetworks(new Network[]{captured});core.setTunFD(tunnel.getFd());
    sessionDNS=systemDNS.toString();sessionInterfaces=snapshots.toString();sessionInterface=nic.getName();sessionInterfaceIndex=nic.getIndex();
    kind=HomeProblem.Kind.SESSION;stage="启动数据面";
-   sessionResolver=new VpnServerResolver(captured);
    StartupResult started=core.startAndroidSessionResult(profile,config,sessionResolver);
    if(!started.getMessage().isEmpty()){
     attemptFailed(epoch,HomeProblem.Kind.SESSION,started.getRetryable(),"启动数据面失败",started.getDetail());return;
