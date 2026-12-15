@@ -226,7 +226,7 @@ extension Profile {
             scenarios[index].bindings = acceptanceBindings + ordinaryBindings
             if !scenarios[index].matchOrder.isEmpty {
                 let order = scenarios[index].matchOrder.filter { !RuleSet.isConnectivityTestRuleID($0) }
-                scenarios[index].matchOrder = acceptanceBindings.map(\.ruleSetID) + order
+                scenarios[index].matchOrder = order.isEmpty ? [] : acceptanceBindings.map(\.ruleSetID) + order
             }
         }
 
