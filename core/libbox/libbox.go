@@ -1998,8 +1998,20 @@ func (l *Libbox) nextLineRuntimeGenerationLocked() uint64 {
 func (l *Libbox) createAnyConnectRuntimeCapability(
 	config engine.VPNConfig,
 ) (*anyConnectRuntimeCapability, error) {
+	return l.createAnyConnectRuntimeCapabilityContext(context.Background(), config)
+}
+
+func (l *Libbox) createAnyConnectRuntimeCapabilityContext(ctx context.Context, config engine.VPNConfig) (*anyConnectRuntimeCapability, error) {
 	connectStarted := time.Now()
-	vpnInfo, err := l.vpn.Connect(config)
+	var vpnInfo *engine.VPNInfo
+	var err error
+	if client, ok := l.vpn.(interface {
+		ConnectContext(context.Context, engine.VPNConfig) (*engine.VPNInfo, error)
+	}); ok {
+		vpnInfo, err = client.ConnectContext(ctx, config)
+	} else {
+		vpnInfo, err = l.vpn.Connect(config)
+	}
 	connectTime := time.Since(connectStarted)
 	if err != nil {
 		return nil, fmt.Errorf("anyconnect dial: %w", err)

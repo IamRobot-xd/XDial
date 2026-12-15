@@ -28,11 +28,12 @@ func (l *Libbox) PrepareAndroidSwitch(profileJSON, systemDNSJSON, basePath, inte
 	l.runtimeUsers.Add(1)
 	ingress := l.packetIngress
 	platform := l.platform.lineRuntimeCapability()
+	host := &androidRuleSession{resolver: resolver, activeVPN: l.activeAnyConnectCapability, vpnIdentity: l.anyConnectRuntimeIdentity}
 	l.mu.Unlock()
 	defer func() { cancel(); l.mu.Lock(); l.androidSwitchCancel = nil; l.mu.Unlock(); l.runtimeUsers.Done() }()
 	preparation := New(nil)
 	preparation.platform = platform
-	generated, err := preparation.prepareAndroidConfigContext(parent, profileJSON, systemDNSJSON, basePath)
+	generated, err := preparation.prepareAndroidConfigContext(parent, profileJSON, systemDNSJSON, basePath, host)
 	if err != nil {
 		return err
 	}

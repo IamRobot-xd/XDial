@@ -562,6 +562,10 @@ URL RuleSet 的 `fetch_line_id` 默认 Direct，仅拥有资源的 DNS、HTTPS�
 完成所需出口、DNS、HTTPS / 重定向 / 全地址 SSRF、内容语义校验与原子落盘后停止。
 失败归因对应 RuleSet，不静默换 Direct。
 
+Android 和 Apple 每条规则单独建立并释放临时 AnyConnect 会话。Android 使用绑定底层网络的
+解析器和 socket 保护。切换或刷新时只借用身份一致且可用的正式 AnyConnect 会话，
+下载结束不关闭该会话。Tailscale 冷下载需要安全身份存储、状态锁和指定的出口节点。
+
 后台刷新可复用正式数据面已有的同一获取 Line，否则建立同类隔离会话；进程级单例冲突时
 保留有效缓存、延后刷新，不破坏已提交连接。
 旧 Subscription 的 GEOIP 资源仅来自显式 `geoip_rule_set_url_template`，含 `{code}` 且为 HTTPS
