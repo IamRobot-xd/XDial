@@ -239,6 +239,7 @@ public final class TunnelService extends VpnService {
  private void updatePath(String path,boolean becameValidated){
   if(stopRequested||destroyed||!active)return;
   if(path.isEmpty()&&!observedPath.isEmpty()&&coreEpoch!=0&&connectedNetwork==null&&!settingUp&&profileImport==null&&!ConnectionOptions.enabled(this,ConnectionOptions.HANDOVER)){finishProblem(HomeProblem.Kind.NETWORK,"首次连接时网络已断开");return;}
+  if(path.isEmpty())wifiName.clear();
   observedPath=path;lifecycle.observeUnderlay(path);
   if(becameValidated)lifecycle.networkBecameReachable();
   reconcile();
@@ -255,16 +256,24 @@ public final class TunnelService extends VpnService {
    if(attempt!=0)connect(attempt);
   }catch(Exception error){finishProblem(HomeProblem.Kind.SESSION,"连接状态异常，请重新连接");}
  }
+ private final WifiNameObservation wifiName=new WifiNameObservation();
  private String currentSSID(){
-   String ssid="";
-   try{if(capabilities!=null && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)==android.content.pm.PackageManager.PERMISSION_GRANTED) {
-    android.net.wifi.WifiManager wifi=(android.net.wifi.WifiManager)getApplicationContext().getSystemService(WIFI_SERVICE);
-    android.net.wifi.WifiInfo info=wifi.getConnectionInfo();
-    if(info!=null && info.getSSID()!=null && !android.net.wifi.WifiManager.UNKNOWN_SSID.equals(info.getSSID())) {
-     ssid=info.getSSID();if(ssid.startsWith("\"") && ssid.endsWith("\"")) ssid=ssid.substring(1,ssid.length()-1);
-    }
-   }}catch(SecurityException unavailable){return "";}
-   return ssid;
+  if(underlay==null||links==null||capabilities==null||!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+    ||checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
+   wifiName.clear();return "";
+  }
+  try{
+   boolean locationEnabled=Build.VERSION.SDK_INT>=28
+    ?getSystemService(android.location.LocationManager.class).isLocationEnabled()
+    :android.provider.Settings.Secure.getInt(getContentResolver(),android.provider.Settings.Secure.LOCATION_MODE,0)!=0;
+   if(!locationEnabled){wifiName.clear();return "";}
+   android.net.wifi.WifiManager wifi=(android.net.wifi.WifiManager)getApplicationContext().getSystemService(WIFI_SERVICE);
+   android.net.wifi.WifiInfo info=wifi==null?null:wifi.getConnectionInfo();
+   String ssid=info==null?null:info.getSSID();
+   if(ssid==null||android.net.wifi.WifiManager.UNKNOWN_SSID.equals(ssid))ssid="";
+   if(ssid.length()>=2&&ssid.startsWith("\"")&&ssid.endsWith("\""))ssid=ssid.substring(1,ssid.length()-1);
+   return wifiName.observe(underlay.getNetworkHandle(),surveyPath(),ssid,SystemClock.elapsedRealtime());
+  }catch(SecurityException unavailable){wifiName.clear();return "";}
  }
  // Link updates such as DNS refreshes do not constitute a different network
  // for the bounce guard. Go combines these physical facts with the SSID.
@@ -721,7 +730,7 @@ public final class TunnelService extends VpnService {
   stopCore();
   if(tunnel!=null){try{tunnel.close();}catch(Exception ignored){}tunnel=null;}
   logTunnelOwnership("released");
-  clearObservation();underlay=null;links=null;capabilities=null;active=false;settingUp=false;setupLine="";tailscaleStatus="";setupMessage="";probeResult="";
+  wifiName.clear();clearObservation();underlay=null;links=null;capabilities=null;active=false;settingUp=false;setupLine="";tailscaleStatus="";setupMessage="";probeResult="";
   OnlineProfileImport completed=profileImport;profileImport=null;importNetwork=null;importLinks=null;if(completed!=null)completed.complete();
  }
  private void logTunnelOwnership(String phase){
