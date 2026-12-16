@@ -78,25 +78,42 @@ func (l *Libbox) checkLine(ctx context.Context, line *anyConnectLineRuntime, r *
 		return
 	}
 	gate := l.recoveryGate.state()
-	if !gate.open {
-		line.setHealth(ctx, r, "waiting")
-		return
-	}
-	waited := false
+	waits := 0
 	for attempt := 0; attempt < 2; attempt++ {
-		if ctx.Err() != nil || !l.recoveryGate.state().open {
+		if ctx.Err() != nil {
 			return
+		}
+		// A closed gate (sleep, no usable Underlay) only postpones the check.
+		// Resume it when the host reports the network usable again.
+		if !l.recoveryGate.openSince(gate) {
+			if !line.setHealth(ctx, r, "waiting") {
+				return
+			}
+			l.publishHealth(ctx, line, reason, false)
+			var err error
+			if gate, err = l.recoveryGate.awaitOpen(ctx, nil); err != nil {
+				return
+			}
+			attempt = -1
+			continue
 		}
 		state := l.healthProof(ctx, r).verdict(reason == "dns-timeout")
 		if !line.setHealth(ctx, r, state) || state == "" || state == "slow" {
 			return
 		}
 		if state == "waiting" {
-			if waited || !waitHealth(ctx, 5*time.Second) {
+			l.publishHealth(ctx, line, reason, false)
+			// Direct is down too: keep re-checking (slower after the first
+			// pause) until the network returns or a new binding cancels us.
+			delay := 5 * time.Second
+			if waits > 0 {
+				delay = 15 * time.Second
+			}
+			if !waitHealth(ctx, delay) {
 				return
 			}
 			// A new direct success needs two fresh tunnel failures.
-			waited = true
+			waits++
 			attempt = -1
 			continue
 		}
@@ -145,6 +162,13 @@ func (l *Libbox) checkLine(ctx context.Context, line *anyConnectLineRuntime, r *
 // Publish a check independently of line_connected (protocol handshake).
 // Callbacks may reenter Stop or Diagnostics, so release all locks first.
 func (l *Libbox) finishHealthCheck(ctx context.Context, line *anyConnectLineRuntime, reason string) {
+	l.publishHealth(ctx, line, reason, true)
+}
+
+// publishHealth reports the current state. A check that stays parked (waiting
+// for the network) publishes without finishing, so observers see "waiting"
+// while the check is still alive.
+func (l *Libbox) publishHealth(ctx context.Context, line *anyConnectLineRuntime, reason string, finish bool) {
 	l.mu.Lock()
 	line.mu.Lock()
 	h := &line.health
@@ -153,8 +177,10 @@ func (l *Libbox) finishHealthCheck(ctx context.Context, line *anyConnectLineRunt
 		l.mu.Unlock()
 		return
 	}
-	h.checking = false
-	h.nextCheck = time.Now().Add(10 * time.Second)
+	if finish {
+		h.checking = false
+		h.nextCheck = time.Now().Add(10 * time.Second)
+	}
 	state, cb := h.state, l.cb
 	line.mu.Unlock()
 	l.mu.Unlock()

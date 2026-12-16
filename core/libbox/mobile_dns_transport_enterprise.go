@@ -82,6 +82,10 @@ func (e *bridgeDNSExchanger) exchangeTCP(
 	request *mDNS.Msg,
 	timeout time.Duration,
 ) (*mDNS.Msg, error) {
+	// The budget covers the handshake as well as reads and writes. A dropped
+	// SYN must not outlive the query (the shared flight has no caller deadline).
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	conn, err := e.bridge.DialTCP(ctx, net.JoinHostPort(server.String(), "53"))
 	if err != nil {
 		return nil, classifyMobileDNSError(err)

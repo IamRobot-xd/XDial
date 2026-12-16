@@ -188,6 +188,29 @@ func TestLineHealthGuardsSwitchSleepAndLateProof(t *testing.T) {
 	}
 }
 
+func TestLineHealthResumesCheckWhenGateReopens(t *testing.T) {
+	client := &gatedRecoveryVPNClient{}
+	l, cb := startGatedAnyConnect(t, client)
+	line := l.anyConnectLine
+	l.probeOutboundAddressFunc = func(context.Context, adapter.Outbound, outboundAddressProbeEndpoint, int) (string, error) {
+		return "192.0.2.1", nil
+	}
+	r := line.dns
+	r.query = func(_ context.Context, _ netip.Addr, _ []byte, q *mDNS.Msg) (*mDNS.Msg, error) {
+		return new(mDNS.Msg).SetReply(q), nil
+	}
+	setGate(t, l, true, true, 60000)
+	for range 3 {
+		line.observeDNS(r, time.Second, errMobileDNSTimeout)
+	}
+	eventually(t, "waiting for wake", func() bool { return cb.has(`"health":"waiting"`) })
+	setGate(t, l, false, true, 60000)
+	eventually(t, "check resumed after wake", func() bool { return cb.has(`"health":"ok"`) })
+	if client.count() != 1 || line.healthSnapshot().State != "" {
+		t.Fatal("resumed check reconnected or left the line degraded")
+	}
+}
+
 func TestLineHealthHealthyRecheckAvoidsLogin(t *testing.T) {
 	client := &gatedRecoveryVPNClient{}
 	l, cb := startGatedAnyConnect(t, client)
