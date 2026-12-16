@@ -286,7 +286,13 @@ public final class TunnelService extends VpnService {
      if(!protect((int)fd))throw new SecurityException("Socket protection denied");
      try(ParcelFileDescriptor duplicate=ParcelFileDescriptor.fromFd((int)fd)){captured.bindSocket(duplicate.getFileDescriptor());}
      protectedSockets.incrementAndGet();
-    }catch(Exception error){if(error instanceof SecurityException)denied.set(true);protectionFailures.incrementAndGet();throw error;}
+    }catch(Exception error){
+     if(error instanceof SecurityException){
+      denied.set(true);
+     }
+     protectionFailures.incrementAndGet();
+     throw error;
+    }
    });
  }
  private void connect(final long epoch){
