@@ -1886,6 +1886,12 @@ func (l *Libbox) coldStart(
 			l.activeTailscaleCapability = tailscaleCapability
 			l.activeNetworkReadiness = firstLineNetworkGeneration(networkGenerations)
 			if l.activeNetworkReadiness != nil {
+				// Android publishes one immutable Underlay per cold start, including
+				// recovery. Allocate its epoch only once the start wins publication.
+				if g := l.activeNetworkReadiness; g.epoch == "" {
+					g.epoch = fmt.Sprintf("android-%d", preparationID)
+					l.networkEpoch, l.lastNetworkReadiness = g.epoch, g
+				}
 				l.activeNetworkReadiness.install(runtimeGeneration, capability, tailscaleCapability)
 			} else if capability != nil {
 				capability.observeUnderlay(platform.underlay(), nil)

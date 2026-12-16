@@ -1068,6 +1068,10 @@ func activeSubscriptionOutbounds(
 	profile *config.Profile,
 	plan *config.ConnectionPlan,
 ) (map[string][]string, error) {
+	return subscriptionOutboundsForPlatform(profile, plan, config.PlatformTransparentProxy)
+}
+
+func subscriptionOutboundsForPlatform(profile *config.Profile, plan *config.ConnectionPlan, platform config.Platform) (map[string][]string, error) {
 	if profile == nil {
 		return nil, fmt.Errorf("active Subscription capability profile is missing")
 	}
@@ -1079,7 +1083,7 @@ func activeSubscriptionOutbounds(
 	conflictingRuntimeTags := make(map[string]bool)
 	for _, subscription := range config.BuildSubscriptionRuntimeCatalog(
 		profile,
-		config.PlatformTransparentProxy,
+		platform,
 	).Subscriptions {
 		subscriptionID := strings.TrimSpace(subscription.ID)
 		if subscriptionID == "" {
