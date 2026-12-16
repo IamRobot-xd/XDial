@@ -4,19 +4,23 @@ package libbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"github.com/kafeifei/xdial/core/config"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/kafeifei/xdial/core/config"
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
 	tun "github.com/sagernet/sing-tun"
 )
 
 const androidSwitchProfile = `{"lines":[{"id":"direct","type":"direct","enabled":true}],"scenarios":[{"id":"one","default_line_id":"direct"},{"id":"two","default_line_id":"direct"}],"active_scenario_id":"one"}`
 
-func TestAndroidSwitchKeepsIngressAndDetachedCandidate(t *testing.T) {
+func startAndroidTestSession(t *testing.T, profile string) (*Libbox, string, *int) {
+	t.Helper()
 	l := New(nil)
 	l.SetSocketProtector(&testSocketProtector{})
 	l.SetNetworkInterfaces(switchNetworkInterfaces)
@@ -28,14 +32,106 @@ func TestAndroidSwitchKeepsIngressAndDetachedCandidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := t.TempDir()
-	config, err := l.PrepareAndroidConfig(androidSwitchProfile, `["192.0.2.53"]`, base, nil)
+	config, err := l.PrepareAndroidConfig(profile, `["192.0.2.53"]`, base, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = l.StartAndroidSession(androidSwitchProfile, config, nil); err != nil {
+	if err = l.StartAndroidSession(profile, config, nil); err != nil {
 		t.Fatal(err)
 	}
-	defer l.Stop()
+	t.Cleanup(func() { l.Stop() })
+	return l, base, &opens
+}
+
+const androidProxyProfile = `{"lines":[{"id":"edge","type":"shadowsocks","enabled":true,"ss_server":"192.0.2.10","ss_port":443,"ss_method":"none","ss_password":"fixture"}],"scenarios":[{"id":"s","default_line_id":"edge"}],"active_scenario_id":"s"}`
+
+func TestAndroidReadinessRequiresCurrentProxyProof(t *testing.T) {
+	l, base, _ := startAndroidTestSession(t, androidProxyProfile)
+	calls := 0
+	l.probeOutboundTLSCapabilitiesFunc = func(ctx context.Context, out adapter.Outbound) outboundTLSCapabilities {
+		calls++
+		if out.Tag() != "proxy-edge" {
+			t.Fatalf("wrong outbound %s", out.Tag())
+		}
+		if calls == 1 || calls == 3 {
+			return outboundTLSCapabilities{IPv4: outboundTLSFamilyCapability{FailureClass: lineReadinessTransient}}
+		}
+		return successfulNetworkProof(ctx, out)
+	}
+	if ready, err := l.AndroidSessionReady(androidProxyProfile, 1000); ready || err != nil {
+		t.Fatalf("unreachable proxy: %v %v", ready, err)
+	}
+	if ready, err := l.AndroidSessionReady(androidProxyProfile, 1000); !ready || err != nil {
+		t.Fatalf("retry: %v %v", ready, err)
+	}
+	source := l.box
+	if err := l.PrepareAndroidSwitch(androidProxyProfile, `["192.0.2.53"]`, base, switchNetworkInterfaces, "test0", 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := l.AndroidPreparedSwitchReady(androidProxyProfile, 1000); ready || err != nil || calls != 3 {
+		t.Fatalf("candidate borrowed old proof: %v %v calls=%d", ready, err, calls)
+	}
+	if err := l.CommitPreparedSwitch(); err == nil || l.box != source {
+		t.Fatal("unproven candidate replaced source")
+	}
+	if err := l.AbortPreparedSwitch(); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := l.AndroidSessionReady(androidProxyProfile, 1000); !ready || err != nil {
+		t.Fatalf("source lost after abort: %v %v", ready, err)
+	}
+	l.mu.Lock()
+	l.networkEpoch = "superseded"
+	l.mu.Unlock()
+	if ready, err := l.AndroidSessionReady(androidProxyProfile, 1000); ready || readinessErrorCode(err) != lineReadinessSuperseded {
+		t.Fatalf("stale proof: %v %v", ready, err)
+	}
+}
+
+func TestAndroidRecoveryRequiresNewSubscriptionProof(t *testing.T) {
+	profile := transparentProxySubscriptionCapabilityProfile()
+	data, err := json.Marshal(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := config.BuildSubscriptionRuntimeCatalog(&profile, config.PlatformNE).Subscriptions[0].ReadinessTags
+	for _, recovering := range []bool{false, true} {
+		l, _, _ := startAndroidTestSession(t, string(data))
+		var got []string
+		l.probeOutboundTLSCapabilitiesFunc = func(ctx context.Context, out adapter.Outbound) outboundTLSCapabilities {
+			got = append(got, out.Tag())
+			if recovering {
+				return outboundTLSCapabilities{IPv4: outboundTLSFamilyCapability{FailureClass: lineReadinessTerminal}}
+			}
+			return successfulNetworkProof(ctx, out)
+		}
+		ready, err := l.AndroidSessionReady(string(data), 1000)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("subscription probes %v, want %v", got, want)
+		}
+		if recovering {
+			if ready || err == nil {
+				t.Fatalf("recovered on stale proof: %v %v", ready, err)
+			}
+		} else if !ready || err != nil {
+			t.Fatalf("initial proof: %v %v", ready, err)
+		}
+		if err := l.Stop(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestAndroidSwitchKeepsIngressAndDetachedCandidate(t *testing.T) {
+	l, base, opens := startAndroidTestSession(t, androidSwitchProfile)
+	l.probeOutboundTLSCapabilitiesFunc = func(context.Context, adapter.Outbound) outboundTLSCapabilities {
+		t.Fatal("Direct must not require TLS")
+		return outboundTLSCapabilities{}
+	}
+	if ready, err := l.AndroidSessionReady(androidSwitchProfile, 1000); !ready || err != nil {
+		t.Fatalf("direct: %v %v", ready, err)
+	}
+	var err error
 	source := l.box
 	ingress := l.packetIngress
 	// A failed VPN lookup must leave the committed Direct session intact.
@@ -66,10 +162,10 @@ func TestAndroidSwitchKeepsIngressAndDetachedCandidate(t *testing.T) {
 	if l.preparedSwitch.runtimeCtx.Err() != nil {
 		t.Fatal("candidate tied to preparation lifetime")
 	}
-	if l.box != source || opens != 1 {
+	if l.box != source || *opens != 1 {
 		t.Fatal("preparation replaced source or TUN")
 	}
-	if ready, err := l.AndroidPreparedSwitchReady(target); err != nil || !ready {
+	if ready, err := l.AndroidPreparedSwitchReady(target, 1000); err != nil || !ready {
 		t.Fatalf("%v %v", ready, err)
 	}
 	if err = l.CommitPreparedSwitch(); err != nil {
@@ -78,7 +174,7 @@ func TestAndroidSwitchKeepsIngressAndDetachedCandidate(t *testing.T) {
 	if err = l.RetireCommittedSwitch(); err != nil {
 		t.Fatal(err)
 	}
-	if l.packetIngress != ingress || opens != 1 || l.runtimeCtx.Err() != nil || l.packetIngress.generation().ctx.Err() != nil {
+	if l.packetIngress != ingress || *opens != 1 || l.runtimeCtx.Err() != nil || l.packetIngress.generation().ctx.Err() != nil {
 		t.Fatal("source retirement killed candidate/ingress")
 	}
 	if err = l.PrepareAndroidSwitch(target, `["192.0.2.53"]`, base, switchNetworkInterfaces, "test0", 1, nil); err != nil {

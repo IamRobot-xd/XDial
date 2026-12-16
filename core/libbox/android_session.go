@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/kafeifei/xdial/core/config"
+	"github.com/kafeifei/xdial/core/engine"
 )
 
 // StartAndroidSession selects the effective protocol from the shared Profile.
@@ -15,7 +16,8 @@ func (l *Libbox) StartAndroidSession(profileJSON, configJSON string, resolver An
 	if err != nil {
 		return err
 	}
-	if _, err = config.BuildConnectionPlan(profile); err != nil {
+	plan, err := config.BuildConnectionPlan(profile)
+	if err != nil {
 		return err
 	}
 	line := profile.ActiveVPNLine()
@@ -36,24 +38,28 @@ func (l *Libbox) StartAndroidSession(profileJSON, configJSON string, resolver An
 			return err
 		}
 	}
-	if line == nil {
-		if tail != nil {
-			return l.StartStandaloneWithTailscaleLineID(tailID, tailIdentity, configJSON)
+	var vpn *engine.VPNConfig
+	var identity string
+	if line != nil {
+		if strings.TrimSpace(line.VPNServer) == "" || strings.TrimSpace(line.VPNUsername) == "" || line.VPNPassword == "" {
+			return fmt.Errorf("AnyConnect credentials are missing")
 		}
-		return l.StartStandalone(configJSON)
+		address, err := l.resolveAndroidServer(line.VPNServer, resolver)
+		if err != nil {
+			return err
+		}
+		identity, err = lineRuntimeIdentity(profile, line)
+		if err != nil {
+			return err
+		}
+		value := startVPNConfig(line.VPNServer, address, line.VPNUsername, line.VPNPassword, line.AllowInsecure)
+		vpn = &value
 	}
-	if strings.TrimSpace(line.VPNServer) == "" || strings.TrimSpace(line.VPNUsername) == "" || line.VPNPassword == "" {
-		return fmt.Errorf("AnyConnect credentials are missing")
-	}
-	address, err := l.resolveAndroidServer(line.VPNServer, resolver)
+	g, err := l.androidNetworkGeneration(profile, plan, configJSON, false)
 	if err != nil {
 		return err
 	}
-	identity, err := lineRuntimeIdentity(profile, line)
-	if err != nil {
-		return err
-	}
-	return l.StartResolvedWithLineRuntimes(line.VPNServer, address, line.VPNUsername, line.VPNPassword, line.AllowInsecure, identity, tailID, tailIdentity, configJSON)
+	return l.coldStart(configJSON, vpn, identity, tailID, tailIdentity, g)
 }
 
 func (l *Libbox) StartAndroidSessionResult(profileJSON, configJSON string, resolver AndroidServerResolver) *StartupResult {

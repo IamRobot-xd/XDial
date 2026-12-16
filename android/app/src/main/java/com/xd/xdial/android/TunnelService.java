@@ -50,6 +50,7 @@ public final class TunnelService extends VpnService {
  private VpnServerResolver sessionResolver;
  private final java.util.concurrent.atomic.AtomicLong switchRequests=new java.util.concurrent.atomic.AtomicLong();
  private final ScheduledExecutorService worker=Executors.newSingleThreadScheduledExecutor();
+ private final ExecutorService readiness=Executors.newSingleThreadExecutor();
  private final ExecutorService probes=Executors.newSingleThreadExecutor();
  private final ConnectionController lifecycle=Libbox.newConnectionController();
  private volatile Libbox_ core;
@@ -444,23 +445,50 @@ public final class TunnelService extends VpnService {
   catch(Exception error){tailscaleStatus="";setupMessage="暂时无法读取账号状态";}
   statusRefresh=worker.schedule(()->refreshTailscale(epoch),2000,TimeUnit.MILLISECONDS);
  }
+ // Keep the lifecycle worker free to cancel a probe on Stop or Underlay change.
+ private interface ReadyResult { void accept(boolean ready,Exception error); }
+ private void checkLines(String profile,long deadline,boolean prepared,ReadyResult result){
+  Libbox_ owner=core;long token=switchToken;
+  readiness.execute(()->{
+   boolean ready=false;Exception error=null;
+   try{
+    long remaining=deadline-SystemClock.elapsedRealtime();
+    if(remaining>0)ready=prepared?owner.androidPreparedSwitchReady(profile,remaining):owner.androidSessionReady(profile,remaining);
+   }catch(Exception failure){error=failure;}
+   boolean verified=ready;Exception failure=error;
+   enqueue(()->{
+    if(core!=owner||stopRequested||!active||(prepared&&(!switching||token!=switchToken)))return;
+    result.accept(verified&&SystemClock.elapsedRealtime()<deadline,failure);
+   });
+  });
+ }
  private void awaitReady(long epoch,String profile,String systemDNS,long deadline){
   if(core==null||coreEpoch!=epoch||!active)return;
   if(stopRequested){state="未连接";finish();return;}
-  try{
-   if(core.androidSessionReady(profile)){
-    coreReady=true;MobileSelection.get(this).connected(true);lifecycle.completeAttempt(epoch,true,false,SystemClock.elapsedRealtime());connectedNetwork=underlay;trafficSource=core;connectedSince=SystemClock.elapsedRealtime();state="已连接";showNotice(Notice.CONNECTED);
-    runningScenario(new JSONObject(profile),false);
-    Libbox_ committed=core;String base=getNoBackupFilesDir().getAbsolutePath();
-    probes.execute(()->{try{android.util.Log.i("XDialRuleRefresh",committed.refreshAndroidRuleSets(profile,systemDNS,base));}catch(Exception ignored){/* Valid cache and traffic remain usable. */}});
-    return;
+  long revision=observedNetworkRevision.get();
+  state="正在验证出口连接";showNotice(Notice.VERIFYING);
+  checkLines(profile,deadline,false,(ready,failure)->{
+   if(coreEpoch!=epoch)return;
+   try{
+    if(revision!=observedNetworkRevision.get()||underlay==null||links==null||!links.equals(connectivity.getLinkProperties(underlay))){
+     if(SystemClock.elapsedRealtime()>=deadline){attemptFailed(epoch,HomeProblem.Kind.NETWORK,true,"网络已变化","");return;}
+     statusRefresh=worker.schedule(()->awaitReady(epoch,profile,systemDNS,deadline),500,TimeUnit.MILLISECONDS);return;
+    }
+    if(failure!=null)throw failure;
+    if(ready){
+     coreReady=true;MobileSelection.get(this).connected(true);lifecycle.completeAttempt(epoch,true,false,SystemClock.elapsedRealtime());connectedNetwork=underlay;trafficSource=core;connectedSince=SystemClock.elapsedRealtime();state="已连接";showNotice(Notice.CONNECTED);
+     runningScenario(new JSONObject(profile),false);
+     Libbox_ committed=core;String base=getNoBackupFilesDir().getAbsolutePath();
+     probes.execute(()->{try{android.util.Log.i("XDialRuleRefresh",committed.refreshAndroidRuleSets(profile,systemDNS,base));}catch(Exception ignored){/* Valid cache and traffic remain usable. */}});
+     return;
+    }
+    if(SystemClock.elapsedRealtime()>=deadline){attemptFailed(epoch,HomeProblem.Kind.EXIT,true,"出口连接超时","");return;}
+    statusRefresh=worker.schedule(()->awaitReady(epoch,profile,systemDNS,deadline),1000,TimeUnit.MILLISECONDS);
+   }catch(Exception error){
+    String reason="出口未就绪，请检查线路配置和授权",detail=describe(error);
+    recordFailure(reason,detail);finishProblem(HomeProblem.Kind.EXIT,reason,detail);
    }
-   if(SystemClock.elapsedRealtime()>=deadline){attemptFailed(epoch,HomeProblem.Kind.EXIT,true,"出口连接超时","");return;}
-   state="正在验证出口连接";showNotice(Notice.VERIFYING);statusRefresh=worker.schedule(()->awaitReady(epoch,profile,systemDNS,deadline),1000,TimeUnit.MILLISECONDS);
-  }catch(Exception error){
-   String reason="出口未就绪，请检查 Tailscale 登录、授权和节点状态",detail=describe(error);
-   recordFailure(reason,detail);finishProblem(HomeProblem.Kind.EXIT,reason,detail);
-  }
+  });
  }
  private void publishObservation(String value){if(!value.equals(homeObservation)){homeObservation=value;selectionRevision++;}}
  private void runningScenario(JSONObject profile,boolean liveSwitch){
@@ -571,25 +599,27 @@ public final class TunnelService extends VpnService {
  }
  private void awaitSwitch(long request,long epoch,long revision,String profile,long deadline){
   if(!switchCurrent(request,epoch,revision)){abortSwitch();if(!stopRequested)state="场景准备已取消 · 原连接继续使用";return;}
-  try{
-   MobileSelection selection=MobileSelection.get(this);
-   if(!candidateCurrent(selection))throw new java.io.InterruptedIOException("Stale observation");
-   if(!core.androidPreparedSwitchReady(profile)){
-    if(SystemClock.elapsedRealtime()>=deadline)throw new java.io.IOException("Candidate readiness timeout");
-    switchRefresh=worker.schedule(()->awaitSwitch(request,epoch,revision,profile,deadline),500,TimeUnit.MILLISECONDS);return;
-   }
-   if(!switchCurrent(request,epoch,revision)||!candidateCurrent(selection))throw new java.io.InterruptedIOException("Stale candidate");
-   JSONObject committedProfile=new JSONObject(profile);
-   selection.commitConnected(switchToken,core);
-   runningScenario(committedProfile,true);
-   switchToken=0;switching=false;switchRefresh=null;selectionRevision++;state="已连接";event("场景切换完成");logTunnelOwnership("switch-committed");
-   if(candidateKey!=null){publishObservation(selection.observation(candidateKey,candidateCountry));candidateKey=null;}
-   final Libbox_ committed=core;
-   retireSwitch=worker.schedule(()->{retireSwitch=null;if(core==committed)try{committed.retireCommittedSwitch();logTunnelOwnership("switch-retired");}catch(Exception error){finishProblem(HomeProblem.Kind.SCENE,"场景清理异常，请重新连接");}},1,TimeUnit.SECONDS);
-   String dns=sessionDNS,base=getNoBackupFilesDir().getAbsolutePath();
-   probes.execute(()->{try{android.util.Log.i("XDialRuleRefresh",committed.refreshAndroidRuleSets(profile,dns,base));}catch(Exception ignored){}});
-  }catch(MobileSelection.SelectionRollbackException failure){finishProblem(HomeProblem.Kind.SCENE,"场景保存异常，请重新连接");}
-  catch(Exception failure){abortSwitch();if(!stopRequested)state="场景切换失败 · 原连接继续使用";}
+  checkLines(profile,deadline,true,(ready,probeError)->{
+   try{
+    MobileSelection selection=MobileSelection.get(this);
+    if(!switchCurrent(request,epoch,revision)||!candidateCurrent(selection))throw new java.io.InterruptedIOException("Stale observation");
+    if(probeError!=null)throw probeError;
+    if(!ready){
+     if(SystemClock.elapsedRealtime()>=deadline)throw new java.io.IOException("Candidate readiness timeout");
+     switchRefresh=worker.schedule(()->awaitSwitch(request,epoch,revision,profile,deadline),500,TimeUnit.MILLISECONDS);return;
+    }
+    JSONObject committedProfile=new JSONObject(profile);
+    selection.commitConnected(switchToken,core);
+    runningScenario(committedProfile,true);
+    switchToken=0;switching=false;switchRefresh=null;selectionRevision++;state="已连接";event("场景切换完成");logTunnelOwnership("switch-committed");
+    if(candidateKey!=null){publishObservation(selection.observation(candidateKey,candidateCountry));candidateKey=null;}
+    final Libbox_ committed=core;
+    retireSwitch=worker.schedule(()->{retireSwitch=null;if(core==committed)try{committed.retireCommittedSwitch();logTunnelOwnership("switch-retired");}catch(Exception error){finishProblem(HomeProblem.Kind.SCENE,"场景清理异常，请重新连接");}},1,TimeUnit.SECONDS);
+    String dns=sessionDNS,base=getNoBackupFilesDir().getAbsolutePath();
+    probes.execute(()->{try{android.util.Log.i("XDialRuleRefresh",committed.refreshAndroidRuleSets(profile,dns,base));}catch(Exception ignored){}});
+   }catch(MobileSelection.SelectionRollbackException failure){finishProblem(HomeProblem.Kind.SCENE,"场景保存异常，请重新连接");}
+   catch(Exception failure){abortSwitch();if(!stopRequested)state="场景切换失败 · 原连接继续使用";}
+  });
  }
  private void abortSwitch(){
   candidateKey=null;
@@ -662,5 +692,5 @@ public final class TunnelService extends VpnService {
  private void finish(){showNotice(Notice.STOPPING);try{cleanup();}finally{removeNotification();stopSelf();}}
  private void cancelPreparation(){stopRequested=true;showNotice(Notice.STOPPING);OnlineProfileImport request=profileImport;if(request!=null){request.cancelled=true;}switchRequests.incrementAndGet();Libbox_ preparing=core;if(preparing!=null)preparing.cancelPreparation();}
  @Override public void onRevoke(){if(noticeSession.end()){ConnectionAlerts.disconnected(this,true);}cancelPreparation();enqueue(()->{finishProblem(HomeProblem.Kind.VPN,"VPN 授权已撤销");});}
- @Override public void onDestroy(){noticeSession.end();destroyed=true;cancelPreparation();probes.shutdownNow();worker.execute(this::cleanup);worker.shutdown();super.onDestroy();}
+ @Override public void onDestroy(){noticeSession.end();destroyed=true;cancelPreparation();readiness.shutdownNow();probes.shutdownNow();worker.execute(this::cleanup);worker.shutdown();super.onDestroy();}
 }

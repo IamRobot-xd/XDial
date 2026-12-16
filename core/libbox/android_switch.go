@@ -96,7 +96,18 @@ func (l *Libbox) PrepareAndroidSwitch(profileJSON, systemDNSJSON, basePath, inte
 	if parent.Err() != nil {
 		return fmt.Errorf("Android switch cancelled")
 	}
-	return l.prepareSwitchContext(parent, string(data), lineID, identity, vpnConfig, tailID, tailIdentity, interfacesJSON, defaultName, defaultIndex)
+	plan, err := config.BuildConnectionPlan(profile)
+	if err != nil {
+		return err
+	}
+	g, err := l.androidNetworkGeneration(profile, plan, string(data), true)
+	if err != nil {
+		return err
+	}
+	if g.underlay.defaultInterface != lineNetworkInterfaceKey(defaultIndex, defaultName) {
+		return fmt.Errorf("Android switch Underlay changed")
+	}
+	return l.prepareSwitchContext(parent, string(data), lineID, identity, vpnConfig, tailID, tailIdentity, interfacesJSON, defaultName, defaultIndex, g)
 }
 
 // AndroidSwitchRequiresReconnect classifies the process-exclusive protocol
