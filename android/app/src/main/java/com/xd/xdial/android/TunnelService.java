@@ -58,6 +58,7 @@ public final class TunnelService extends VpnService {
  private ConnectivityManager connectivity;
  private Network underlay;
  private LinkProperties links;
+ private final UnderlayAttempt<Network,LinkProperties> attemptUnderlay=new UnderlayAttempt<>();
  private NetworkCapabilities capabilities;
  private boolean watching,blocked;
  private volatile boolean destroyed,stopRequested;
@@ -290,6 +291,7 @@ public final class TunnelService extends VpnService {
    if(captured==null || links==null || capabilities==null)throw new java.net.SocketException("Underlay unavailable");
    NetworkInterface nic=NetworkInterface.getByName(links.getInterfaceName());
    if(nic==null)throw new java.net.SocketException("Interface unavailable");
+   attemptUnderlay.begin(captured,links);
    kind=HomeProblem.Kind.PROFILE;stage="配置编译";
    JSONArray systemDNS = new JSONArray();
    for(java.net.InetAddress server : links.getDnsServers()) systemDNS.put(UnderlayDNS.address(server,nic.getIndex()));
@@ -419,6 +421,12 @@ public final class TunnelService extends VpnService {
  private void attemptFailed(long epoch,HomeProblem.Kind kind,boolean retryable,String message,String detail){
   String headline=FailureReason.headline(detail);if(!headline.isEmpty())message=headline;
   failureDetail=detail;
+  // Network callbacks queue behind this worker, so read the OS's current view:
+  // a failure racing the loss of the attempt's network must not end the intent.
+  Network attempted=attemptUnderlay.network();
+  boolean moved=!retryable&&attemptUnderlay.changed(attempted==null?null:connectivity.getLinkProperties(attempted));
+  if(moved)android.util.Log.i("XDialLifecycle","phase=attempt-failed underlay_changed=true");
+  retryable=UnderlayAttempt.retryable(retryable,moved);
   stopCore();
   if(stopRequested){state="未连接";finish();return;}
   recordFailure(message,detail);
@@ -663,7 +671,7 @@ public final class TunnelService extends VpnService {
   stopCore();
   if(tunnel!=null){try{tunnel.close();}catch(Exception ignored){}tunnel=null;}
   logTunnelOwnership("released");
-  clearObservation();underlay=null;links=null;capabilities=null;active=false;settingUp=false;setupLine="";tailscaleStatus="";setupMessage="";probeResult="";
+  clearObservation();underlay=null;links=null;attemptUnderlay.clear();capabilities=null;active=false;settingUp=false;setupLine="";tailscaleStatus="";setupMessage="";probeResult="";
   OnlineProfileImport completed=profileImport;profileImport=null;importNetwork=null;importLinks=null;if(completed!=null)completed.complete();
  }
  private void logTunnelOwnership(String phase){

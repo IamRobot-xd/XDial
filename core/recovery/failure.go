@@ -32,7 +32,9 @@ func IsTransient(err error) bool {
 	if errors.As(err, &networkError) && (networkError.Timeout() || networkError.Temporary()) {
 		return true
 	}
-	for _, cause := range []error{syscall.ECONNRESET, syscall.ECONNREFUSED, syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.ETIMEDOUT, syscall.ENETDOWN, syscall.EPIPE} {
+	// ECONNABORTED: Android destroys sockets bound to a departed network, so a
+	// dial racing an Underlay loss surfaces as "software caused connection abort".
+	for _, cause := range []error{syscall.ECONNRESET, syscall.ECONNREFUSED, syscall.ECONNABORTED, syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.ETIMEDOUT, syscall.ENETDOWN, syscall.EPIPE} {
 		if errors.Is(err, cause) {
 			return true
 		}
