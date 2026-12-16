@@ -63,5 +63,5 @@ func (l *Libbox) StartAndroidSession(profileJSON, configJSON string, resolver An
 }
 
 func (l *Libbox) StartAndroidSessionResult(profileJSON, configJSON string, resolver AndroidServerResolver) *StartupResult {
-	return startupResult("", l.StartAndroidSession(profileJSON, configJSON, resolver))
+	return androidStartupResult("", l.StartAndroidSession(profileJSON, configJSON, resolver))
 }

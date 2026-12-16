@@ -1593,6 +1593,8 @@ func (l *Libbox) start(
 	)
 }
 
+var errAnyConnectStartupCapabilityLost = errors.New("AnyConnect capability is unavailable")
+
 // coldStart prepares every potentially blocking Line and sing-box resource
 // outside the lifecycle mutex. startPreparationID is the publication token:
 // Stop invalidates it and the pool generation while holding l.mu, then waits
@@ -1765,9 +1767,7 @@ func (l *Libbox) coldStart(
 			var ok bool
 			capability, ok = pooledCapability.(*anyConnectRuntimeCapability)
 			if !ok || !capability.available() {
-				startErr = fmt.Errorf(
-					"AnyConnect capability is unavailable",
-				)
+				startErr = errAnyConnectStartupCapabilityLost
 			} else {
 				capabilitySnapshot = capability.snapshot()
 			}
@@ -1943,7 +1943,7 @@ func (l *Libbox) coldStart(
 		}
 	}
 	if startErr == nil && preparationIsCurrent && !capabilityIsCurrent {
-		startErr = fmt.Errorf("AnyConnect capability is unavailable")
+		startErr = errAnyConnectStartupCapabilityLost
 		startErrorCode = ErrCodeNetwork
 	}
 	if startErr == nil && preparationIsCurrent &&

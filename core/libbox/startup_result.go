@@ -15,6 +15,8 @@ type StartupResult struct {
 	Retryable bool
 	// Detail is the full sanitized cause chain, for the owner of the device.
 	Detail string
+	// Only Android startup sets this hint. The gomobile accessor is Android-only.
+	retryOnNetworkChange bool
 }
 
 func startupResult(value string, err error) *StartupResult {
