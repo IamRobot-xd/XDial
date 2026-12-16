@@ -254,7 +254,7 @@ func (l *Libbox) prepareAndroidConfigContext(parentContext context.Context, prof
 }
 
 func (l *Libbox) PrepareAndroidConfigResult(profileJSON, systemDNSJSON, basePath string, resolver AndroidServerResolver) *StartupResult {
-	return startupResult(l.PrepareAndroidConfig(profileJSON, systemDNSJSON, basePath, resolver))
+	return androidStartupResult(l.PrepareAndroidConfig(profileJSON, systemDNSJSON, basePath, resolver))
 }
 
 type androidRuleSession struct {

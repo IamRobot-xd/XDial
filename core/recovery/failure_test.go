@@ -22,7 +22,7 @@ func TestIsTransientClassifiesSocketFailures(t *testing.T) {
 		err  error
 		want bool
 	}{
-		{"connection aborted after underlay loss", dialFailure(syscall.ECONNABORTED), true},
+		{"aborted dial has no shared retry override", dialFailure(syscall.ECONNABORTED), false},
 		{"connection reset", dialFailure(syscall.ECONNRESET), true},
 		{"network unreachable", dialFailure(syscall.ENETUNREACH), true},
 		{"deadline", fmt.Errorf("start: %w", context.DeadlineExceeded), true},
