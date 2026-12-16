@@ -79,7 +79,7 @@ public final class TunnelService extends VpnService {
   try {worker.execute(()->{if(!destroyed)action.run();});}catch(RejectedExecutionException ignored){}
  }
  private final ConnectivityManager.NetworkCallback networks=new ConnectivityManager.NetworkCallback() {
-  @Override public void onAvailable(Network network) {clearObservation();invalidateImport(network,null,false);observedNetworkRevision.incrementAndGet();enqueue(()->{if(!active||endOnNetworkChange(network)){return;}underlay=network;links=null;capabilities=null;blocked=false;});}
+  @Override public void onAvailable(Network network) {attemptUnderlay.available(network);clearObservation();invalidateImport(network,null,false);observedNetworkRevision.incrementAndGet();enqueue(()->{if(!active||endOnNetworkChange(network)){return;}underlay=network;links=null;capabilities=null;blocked=false;});}
   @Override public void onCapabilitiesChanged(Network network,NetworkCapabilities value) {enqueue(()->{
    if(!network.equals(underlay))return;
    int validated=NetworkCapabilities.NET_CAPABILITY_VALIDATED;
@@ -88,7 +88,7 @@ public final class TunnelService extends VpnService {
   });}
   @Override public void onLinkPropertiesChanged(Network network,LinkProperties value) {invalidateImport(network,value,false);observedNetworkRevision.incrementAndGet();enqueue(()->{if(network.equals(underlay)){links=value;observe();}});}
   @Override public void onBlockedStatusChanged(Network network,boolean value) {if(value)invalidateImport(network,null,true);observedNetworkRevision.incrementAndGet();enqueue(()->{if(network.equals(underlay)){blocked=value;observe();}});}
-  @Override public void onLost(Network network) {clearObservation();invalidateImport(network,null,true);observedNetworkRevision.incrementAndGet();enqueue(()->{if(network.equals(underlay)){if(endOnNetworkChange(null)){return;}underlay=null;links=null;capabilities=null;updatePath("",false);}});}
+  @Override public void onLost(Network network) {attemptUnderlay.lost(network);clearObservation();invalidateImport(network,null,true);observedNetworkRevision.incrementAndGet();enqueue(()->{if(network.equals(underlay)){if(endOnNetworkChange(null)){return;}underlay=null;links=null;capabilities=null;updatePath("",false);}});}
  };
  private final ConnectivityManager.NetworkCallback defaultNetwork=new ConnectivityManager.NetworkCallback(){
   @Override public void onAvailable(Network network){enqueue(TunnelService.this::acquireSystemNetwork);}
@@ -276,16 +276,21 @@ public final class TunnelService extends VpnService {
   }
   return links.getInterfaceName()+":"+gateways;
  }
+ private java.util.concurrent.atomic.AtomicBoolean protectionDenied;
  private void bindProtector(Libbox_ runtime,Network captured)throws Exception{
+   // Keep a late callback from a retired runtime or country probe isolated.
+   java.util.concurrent.atomic.AtomicBoolean denied=new java.util.concurrent.atomic.AtomicBoolean();
+   if(runtime==core)protectionDenied=denied;
    runtime.setSocketProtector(fd->{
     try{
-     if(!protect((int)fd))throw new IllegalStateException("Socket protection denied");
+     if(!protect((int)fd))throw new SecurityException("Socket protection denied");
      try(ParcelFileDescriptor duplicate=ParcelFileDescriptor.fromFd((int)fd)){captured.bindSocket(duplicate.getFileDescriptor());}
      protectedSockets.incrementAndGet();
-    }catch(Exception error){protectionFailures.incrementAndGet();throw error;}
+    }catch(Exception error){if(error instanceof SecurityException)denied.set(true);protectionFailures.incrementAndGet();throw error;}
    });
  }
  private void connect(final long epoch){
+  protectionDenied=null;
   state="正在连接";probeResult="";failureDetail="";coreEpoch=epoch;showNotice(profileImport!=null?Notice.IMPORTING:settingUp?Notice.SETUP:Notice.CONNECTING);
   String stage="配置读取";HomeProblem.Kind kind=HomeProblem.Kind.PROFILE;
   try {
@@ -398,7 +403,7 @@ public final class TunnelService extends VpnService {
    }else{
     sessionResolver=new VpnServerResolver(captured);
     StartupResult prepared=core.prepareAndroidConfigResult(profile,systemDNS.toString(),getNoBackupFilesDir().getAbsolutePath(),sessionResolver);
-    if(!prepared.getMessage().isEmpty()){attemptFailed(epoch,HomeProblem.Kind.PROFILE,prepared.getRetryable(),"准备配置失败",prepared.getDetail());return;}
+    if(!prepared.getMessage().isEmpty()){attemptFailed(epoch,HomeProblem.Kind.PROFILE,prepared.getRetryable(),prepared.getRetryOnNetworkChange(),"准备配置失败",prepared.getDetail());return;}
     config=prepared.getValue();
    }
    preparationSockets=protectedSockets.get()-beforePreparation;
@@ -427,7 +432,7 @@ public final class TunnelService extends VpnService {
    kind=HomeProblem.Kind.SESSION;stage="启动数据面";
    StartupResult started=core.startAndroidSessionResult(profile,config,sessionResolver);
    if(!started.getMessage().isEmpty()){
-    attemptFailed(epoch,HomeProblem.Kind.SESSION,started.getRetryable(),"启动数据面失败",started.getDetail());return;
+    attemptFailed(epoch,HomeProblem.Kind.SESSION,started.getRetryable(),started.getRetryOnNetworkChange(),"启动数据面失败",started.getDetail());return;
    }
    logTunnelOwnership("connected-ingress");
    if(stopRequested){state="未连接";finish();return;}
@@ -437,18 +442,29 @@ public final class TunnelService extends VpnService {
    awaitReady(epoch,profile,systemDNS.toString(),SystemClock.elapsedRealtime()+30000);
   }catch(Exception error){
    if(profileImport!=null){state="配置下载未完成，原配置保留";finish();return;}
-   attemptFailed(epoch,kind,error instanceof java.net.SocketException||error instanceof java.net.SocketTimeoutException,stage+"失败（"+error.getClass().getSimpleName()+"）",describe(error));
+   boolean transientCause=error instanceof java.net.SocketException||error instanceof java.net.SocketTimeoutException;
+   boolean retryOnChange=!transientCause&&kind==HomeProblem.Kind.NETWORK
+    &&error instanceof java.io.IOException&&!(error instanceof java.io.InterruptedIOException);
+   attemptFailed(epoch,kind,transientCause,retryOnChange,stage+"失败（"+error.getClass().getSimpleName()+"）",describe(error));
   }
  }
  private void attemptFailed(long epoch,HomeProblem.Kind kind,boolean retryable,String message,String detail){
+  attemptFailed(epoch,kind,retryable,false,message,detail);
+ }
+ private void attemptFailed(long epoch,HomeProblem.Kind kind,boolean transientCause,boolean retryOnChange,String message,String detail){
   String headline=FailureReason.headline(detail);if(!headline.isEmpty())message=headline;
   failureDetail=detail;
   // Network callbacks queue behind this worker, so read the OS's current view:
   // a failure racing the loss of the attempt's network must not end the intent.
   Network attempted=attemptUnderlay.network();
-  boolean moved=!retryable&&attemptUnderlay.changed(attempted==null?null:connectivity.getLinkProperties(attempted));
+  boolean denied=protectionDenied!=null&&protectionDenied.get();
+  boolean moved=false;
+  if(retryOnChange&&!denied&&!stopRequested&&attempted!=null){
+   try{moved=attemptUnderlay.changed(connectivity.getLinkProperties(attempted));}
+   catch(SecurityException unavailable){denied=true;}
+  }
   if(moved)android.util.Log.i("XDialLifecycle","phase=attempt-failed underlay_changed=true");
-  retryable=UnderlayAttempt.retryable(retryable,moved);
+  boolean retryable=UnderlayAttempt.retryable(stopRequested,denied,transientCause,retryOnChange,moved);
   stopCore();
   if(stopRequested){state="未连接";finish();return;}
   recordFailure(message,detail);
@@ -506,6 +522,7 @@ public final class TunnelService extends VpnService {
     }
     if(failure!=null)throw failure;
     if(ready){
+     protectionDenied=null; // Later traffic cannot change the completed startup decision.
      verifying=false;coreReady=true;MobileSelection.get(this).connected(true);lifecycle.completeAttempt(epoch,true,false,SystemClock.elapsedRealtime());connectedNetwork=underlay;trafficSource=core;connectedSince=SystemClock.elapsedRealtime();state="已连接";showNotice(Notice.CONNECTED);
      runningScenario(new JSONObject(profile),false);
      // The preflight result may have gone stale while lines were starting.

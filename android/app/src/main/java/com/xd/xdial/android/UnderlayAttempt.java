@@ -1,25 +1,32 @@
 package com.xd.xdial.android;
 
-/**
- * The Underlay snapshot one connection attempt was bound to. When that network
- * is lost or its LinkProperties change before the attempt fails, the failure
- * is a network fact rather than a verdict on the Line: Android destroys
- * sockets of a departed network and the dial may surface any error type.
- * Such failures stay under the bounded recovery budget instead of ending the
- * connection, matching the Windows service's underlay-changed rule.
- *
- * Generic so the decision is testable without Android framework classes.
- */
+/** Network callbacks may arrive while the lifecycle worker is blocked in Go.
+ * Record the selected network immediately, without waiting for that worker.
+ * A duplicate callback or the loss of an unrelated network is not a handover. */
 final class UnderlayAttempt<N,L> {
- private N network;
+ private N selected,network;
  private L links;
+ private boolean moved;
 
- void begin(N network,L links){this.network=network;this.links=links;}
- void clear(){network=null;links=null;}
- N network(){return network;}
+ synchronized void available(N next){
+  selected=next;
+  if(network!=null&&!network.equals(next))moved=true;
+ }
+ synchronized void lost(N previous){
+  if(previous.equals(selected))selected=null;
+  if(previous.equals(network))moved=true;
+ }
+ synchronized void begin(N captured,L snapshot){
+  network=captured;links=snapshot;
+  moved=selected!=null&&!captured.equals(selected);
+ }
+ synchronized void clear(){selected=null;network=null;links=null;moved=false;}
+ synchronized N network(){return network;}
+ synchronized boolean changed(L current){
+  return network!=null&&(moved||current==null||!current.equals(links));
+ }
 
- /** @param current the OS's present LinkProperties for {@link #network()}; null once it is lost. */
- boolean changed(L current){return network!=null&&(current==null||!current.equals(links));}
-
- static boolean retryable(boolean transientCause,boolean underlayChanged){return transientCause||underlayChanged;}
+ static boolean retryable(boolean stopped,boolean denied,boolean transientCause,boolean retryOnChange,boolean changed){
+  return !stopped&&!denied&&(transientCause||(retryOnChange&&changed));
+ }
 }
