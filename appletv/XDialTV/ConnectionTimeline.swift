@@ -237,6 +237,7 @@ enum ConnectionTimeline {
 enum TunnelEngineStatusEvent: Equatable, Sendable {
     case disconnected
     case lineReconnecting(line: String, attempt: Int?, maxAttempts: Int?, closeCode: String?)
+    case lineHealth(state: String, reason: String)
     case lineConnected(line: String, attempt: Int?, maxAttempts: Int?)
     case lineWaiting(line: String, reason: String?, attempt: Int?, maxAttempts: Int?)
 
@@ -260,6 +261,11 @@ enum TunnelEngineStatusEvent: Equatable, Sendable {
                 maxAttempts: positiveInt(object["max_attempts"]),
                 closeCode: safeToken(object["close_code"] as? String)
             )
+        case "line_health":
+            guard let state = object["health"] as? String, state == "ok" || LineHealth(rawValue: state) != nil,
+                  let reason = object["reason"] as? String, ["dns-timeout", "network-change"].contains(reason)
+            else { return nil }
+            return .lineHealth(state: state, reason: reason)
         case "line_connected":
             return .lineConnected(
                 line: normalizedLineLabel(object["line_type"] as? String),
@@ -282,6 +288,7 @@ enum TunnelEngineStatusEvent: Equatable, Sendable {
         switch self {
         case .disconnected: return nil
         case .lineReconnecting: return "line_reconnecting"
+        case .lineHealth: return "line_health"
         case .lineConnected: return "line_connected"
         case .lineWaiting: return "line_waiting"
         }
@@ -289,6 +296,7 @@ enum TunnelEngineStatusEvent: Equatable, Sendable {
 
     var timelineResult: ConnectionTimeline.Result? {
         switch self {
+        case .lineHealth(let state, _): return state == "ok" ? .ok : .failed
         case .lineConnected: return .ok
         case .disconnected, .lineReconnecting, .lineWaiting: return nil
         }
@@ -307,6 +315,8 @@ enum TunnelEngineStatusEvent: Equatable, Sendable {
                 parts.append(closeCode)
             }
             return parts.joined(separator: " ")
+        case .lineHealth(let state, let reason):
+            return "anyconnect \(reason) \(state)"
         case .lineConnected(let line, let attempt, let maxAttempts):
             var parts = [line]
             if let budget = Self.attemptSummary(attempt: attempt, maxAttempts: maxAttempts) {
@@ -723,6 +733,41 @@ enum EngineRuntimeDiagnosticFormatter {
         return "if=\(name)(\(tags.joined(separator: ",")))"
     }
 
+    // Keep the share sheet safe even when a newer extension sends unknown fields.
+    static func healthSummary(from engine: [String: Any]) -> String? {
+        guard let health = engine["line_health"] as? [String: Any] else { return nil }
+        var parts: [String] = []
+        if let state = health["state"] as? String, LineHealth(rawValue: state) != nil {
+            parts.append("health=\(state)")
+        }
+        func counts(_ value: [String: Any], label: String) {
+            let total = number(value["queries"])
+            guard total > 0 else { return }
+            let ok = number(value["ok"])
+            let percent = (Double(ok) / Double(total) * 100).rounded()
+            guard (0...100).contains(percent) else { return }
+            parts.append("\(label)=\(ok)/\(total)(\(Int(percent))%) t=\(number(value["timeouts"]))")
+            if let buckets = value["latency"] as? [Int], buckets.count == 4 {
+                parts.append("ms[≤100/≤500/≤1000/>1000]=" + buckets.map(String.init).joined(separator: "/"))
+            }
+        }
+        if let minute = health["minute"] as? [String: Any] {
+            counts(minute, label: "ac_dns_60s")
+        }
+        if let servers = health["servers"] as? [[String: Any]] {
+            for (index, server) in servers.prefix(8).enumerated() {
+                counts(server, label: "dns#\(index + 1)")
+            }
+        }
+        if let reason = health["reason"] as? String, ["dns-timeout", "network-change"].contains(reason) {
+            parts.append("repair=\(reason)")
+            if let result = health["result"] as? String, ["ok", "failed"].contains(result) {
+                parts.append("\(result) \(number(health["recovery_ms"]))ms")
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
     static func compactSummary(from engine: [String: Any], fallbackInterfaceName: String? = nil) -> String? {
         var parts: [String] = []
         if let iface = interfaceDescriptor(from: engine, fallbackName: fallbackInterfaceName) {
@@ -771,6 +816,7 @@ enum EngineRuntimeDiagnosticFormatter {
                 parts.append("dns_ac=\(queries)/e\(errors)/t\(timeouts)/a\(auxErrors)")
             }
         }
+        if let health = healthSummary(from: engine) { parts.append(health) }
         if let refresh = engine["rule_set_refresh"] as? [String: Any] {
             let ok = number(refresh["succeeded"])
             let fail = number(refresh["failed"])
@@ -788,5 +834,18 @@ enum EngineRuntimeDiagnosticFormatter {
     private static func nonEmptyString(_ value: Any?) -> String? {
         guard let value = value as? String, !value.isEmpty else { return nil }
         return value
+    }
+}
+
+enum LineHealth: String, Sendable {
+    case slow, recovering, unavailable, waiting
+
+    func title(isChinese: Bool) -> String {
+        switch self {
+        case .slow: return isChinese ? "已连接 · 网络较慢" : "Connected · Slow network"
+        case .recovering: return isChinese ? "正在恢复线路…" : "Restoring connection…"
+        case .unavailable: return isChinese ? "部分线路不可用" : "Some lines unavailable"
+        case .waiting: return isChinese ? "等待网络恢复…" : "Waiting for network…"
+        }
     }
 }

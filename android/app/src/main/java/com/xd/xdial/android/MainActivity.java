@@ -76,10 +76,21 @@ public final class MainActivity extends LocalizedActivity {
   if(removeVpn!=null){boolean enabled=canRemoveVpn();removeVpn.setEnabled(enabled);removeVpn.setAlpha(enabled?1f:.45f);}
   boolean active=TunnelService.active,ready=active&&TunnelService.connectedSince!=0,needsLogin=!active&&!requiredAccount.isEmpty(),setup=TunnelService.settingUp;
   HomeProblem issue=TunnelService.homeProblem;boolean showProblem=!active&&issue!=null&&issue!=dismissedProblem;problemCard.setVisibility(showProblem?View.VISIBLE:View.GONE);if(showProblem)problemCard.setText(issue.title(this)+t("  ·  查看详情  ›","  ·  View details  ›"));
-  dial.show(setup||showProblem?DialView.Phase.ATTENTION:ready?DialView.Phase.CONNECTED:active?DialView.Phase.WORKING:DialView.Phase.IDLE,setup?t("取消 Tailscale 设置","Cancel Tailscale setup"):ready?t("断开连接","Disconnect"):active?t("取消连接","Cancel connection"):needsLogin?t("登录","Sign in to ")+requiredName:t("连接","Connect"));
-  status.setText(setup?t("正在设置 Tailscale","Setting up Tailscale"):needsLogin&&"未连接".equals(TunnelService.state)?t("还没登录","Not signed in"):ServiceText.display(this,TunnelService.state));
-  if(needsLogin){hint.setText(companySeed?t("登录公司账号后就能连接","Sign in to your company account to connect"):t("登录账号后就能连接","Sign in to your account to connect"));}signIn.setVisibility(needsLogin?View.VISIBLE:View.GONE);if(needsLogin)signIn.setText(t("登录","Sign in to ")+requiredName);
   rate.setVisibility(ready?View.VISIBLE:View.GONE);if(ready&&home.getVisibility()==View.VISIBLE){rate.setText(traffic.sample(this,TunnelService.connectedSince));}else traffic.reset();
+  String warning=ready&&!setup&&TunnelService.state.startsWith("已连接")?lineWarning(traffic.health()):null;
+  dial.show(setup||showProblem||warning!=null?DialView.Phase.ATTENTION:ready?DialView.Phase.CONNECTED:active?DialView.Phase.WORKING:DialView.Phase.IDLE,setup?t("取消 Tailscale 设置","Cancel Tailscale setup"):ready?t("断开连接","Disconnect"):active?t("取消连接","Cancel connection"):needsLogin?t("登录","Sign in to ")+requiredName:t("连接","Connect"));
+  status.setText(warning!=null?warning:setup?t("正在设置 Tailscale","Setting up Tailscale"):needsLogin&&"未连接".equals(TunnelService.state)?t("还没登录","Not signed in"):ServiceText.display(this,TunnelService.state));
+  if(needsLogin){hint.setText(companySeed?t("登录公司账号后就能连接","Sign in to your company account to connect"):t("登录账号后就能连接","Sign in to your account to connect"));}signIn.setVisibility(needsLogin?View.VISIBLE:View.GONE);if(needsLogin)signIn.setText(t("登录","Sign in to ")+requiredName);
+
+ }
+ private String lineWarning(String health){
+  switch(health){
+   case "slow":return t("已连接 · 网络较慢","Connected · Slow network");
+   case "recovering":return t("正在恢复线路…","Restoring connection…");
+   case "unavailable":return t("部分线路不可用","Some lines unavailable");
+   case "waiting":return t("等待网络恢复…","Waiting for network…");
+   default:return null;
+  }
  }
  /** Says why the last attempt failed, both while retrying and after giving up. */
  private String hintText(){

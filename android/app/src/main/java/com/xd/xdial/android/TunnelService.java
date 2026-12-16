@@ -604,7 +604,7 @@ public final class TunnelService extends VpnService {
  private void diagnose(){
   try{
    JSONObject facts=core==null?new JSONObject():new JSONObject(core.diagnostics());JSONObject safe=new JSONObject();
-   for(String key:new String[]{"running","gvisor_compiled","tun_fd_ready"})safe.put(key,facts.opt(key));
+   for(String key:new String[]{"running","gvisor_compiled","tun_fd_ready","line_health"})safe.put(key,facts.opt(key));
    if(core!=null)safe.put("routed_traffic",new JSONObject(core.trafficTotals()));
    safe.put("session_kind",settingUp?"setup":"traffic");safe.put("preparation_protected_sockets",preparationSockets);safe.put("protected_sockets",protectedSockets.get());safe.put("protection_failures",protectionFailures.get());
    safe.put("lifecycle",new JSONObject(lifecycle.snapshot()));android.util.Log.i("XDialDiagnostics",safe.toString());

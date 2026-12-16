@@ -545,6 +545,16 @@ final class ConnectionTimelineTests: XCTestCase {
         XCTAssertEqual(reconnecting?.timelineDetail, "anyconnect attempt=1/3 tls-dpd-timeout")
         XCTAssertFalse(reconnecting?.timelineDetail?.lowercased().contains("vpn") ?? true)
 
+        let health = TunnelEngineStatusEvent.parse(
+            #"{"status":"line_health","health":"unavailable","reason":"dns-timeout"}"#
+        )
+        XCTAssertEqual(health?.timelineStage, "line_health")
+        XCTAssertEqual(health?.timelineResult, .failed)
+        XCTAssertEqual(health?.timelineDetail, "anyconnect dns-timeout unavailable")
+        XCTAssertNil(TunnelEngineStatusEvent.parse(
+            #"{"status":"line_health","health":"ok","reason":"internal.example"}"#
+        ))
+
         let connected = TunnelEngineStatusEvent.parse(
             #"{"status":"line_connected","line_type":"vpn","attempt":2,"max_attempts":3}"#
         )
