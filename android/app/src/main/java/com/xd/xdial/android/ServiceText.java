@@ -35,6 +35,8 @@ public final class ServiceText {
  private static String message(String value){
   switch(value){
    case "请先为此场景选择默认出口":return "Choose a default exit for this scenario first.";
+   case "请先登录当前场景的 VPN 账号":return "Sign in to the VPN account for this scenario first.";
+   case "请先登录目标场景的 VPN 账号，原连接继续使用":return "Sign in to the target VPN account. Your existing connection is still active.";
    case "未连接":return "Disconnected";
    case "正在启动":return "Starting";
    case "等待可用网络":return "Waiting for a network";
