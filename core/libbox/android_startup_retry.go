@@ -29,8 +29,13 @@ func androidStartupResult(value string, err error) *StartupResult {
 		r.Retryable = true
 		return r
 	}
-	// An opaque protocol error may be a credential rejection. Only an unresolved
-	// socket operation can use the host's evidence of a network change.
+	// A session can disappear between a successful dial and publication.
+	// Require host evidence of a handover, never match protocol error text.
+	if errors.Is(err, errAnyConnectStartupCapabilityLost) {
+		r.retryOnNetworkChange = true
+		return r
+	}
+	// Other opaque protocol errors may be credential rejections.
 	var op *net.OpError
 	var addr *net.AddrError
 	var invalidAddr net.InvalidAddrError

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/kafeifei/xdial/core/engine"
 )
 
 func TestAndroidStartupFailureAcrossHandover(t *testing.T) {
@@ -25,6 +27,9 @@ func TestAndroidStartupFailureAcrossHandover(t *testing.T) {
 		{"temporary DNS", &net.DNSError{IsTemporary: true}, true, true, true},
 		{"unclassified dial", socket(errors.New("transport interrupted")), false, false, true},
 		{"unclassified read", &net.OpError{Op: "read", Err: syscall.EIO}, false, false, true},
+		{"lost capability", errAnyConnectStartupCapabilityLost, false, false, true},
+		{"same message without typed cause", errors.New("AnyConnect capability is unavailable"), false, false, false},
+		{"permission plus lost capability", errors.Join(syscall.EPERM, errAnyConnectStartupCapabilityLost), false, false, false},
 		{"credentials", errors.New("AnyConnect connect: Login failed"), false, false, false},
 		{"invalid configuration", errors.New("invalid profile"), false, false, false},
 		{"unknown non-network", errors.New("unknown"), false, false, false},
@@ -74,5 +79,25 @@ func TestAndroidStartupFailureAcrossHandover(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAndroidStartupLostAnyConnectCapability(t *testing.T) {
+	// The dial succeeded, but its session disappeared before publication.
+	client := &startTestVPNClient{
+		session: newStartTestSession(),
+		info:    &engine.VPNInfo{VPNAddress: "10.0.0.2", DNS: []string{"10.0.0.53"}, MTU: 1400},
+	}
+	client.Disconnect()
+	l := New(nil)
+	l.vpn = client
+	l.SetNetworkInterfaces(switchNetworkInterfaces)
+	l.SetDefaultInterface("test0", 1)
+	result := l.StartAndroidSessionResult(androidVPNLookupProfile, "{}", androidLookupFunc(func(_ string, answer *AndroidServerAnswer) AndroidLookupCancel {
+		answer.Success("192.0.2.1")
+		return nil
+	}))
+	if result.Message != "AnyConnect capability is unavailable" || result.Retryable || !result.retryOnNetworkChange {
+		t.Fatalf("expected retry only on handover, got %+v", result)
 	}
 }
