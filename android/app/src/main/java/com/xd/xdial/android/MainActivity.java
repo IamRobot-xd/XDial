@@ -74,11 +74,11 @@ public final class MainActivity extends LocalizedActivity {
  }
  private void renderHero(){
   if(removeVpn!=null){boolean enabled=canRemoveVpn();removeVpn.setEnabled(enabled);removeVpn.setAlpha(enabled?1f:.45f);}
-  boolean active=TunnelService.active,ready=active&&TunnelService.connectedSince!=0,needsLogin=!active&&!requiredAccount.isEmpty(),setup=TunnelService.settingUp;
+  boolean active=TunnelService.active,ready=active&&TunnelService.connectedSince!=0,needsLogin=!active&&!requiredAccount.isEmpty()&&(!automatic.isChecked()||TunnelService.homeProblem!=null),setup=TunnelService.settingUp;
   HomeProblem issue=TunnelService.homeProblem;boolean showProblem=!active&&issue!=null&&issue!=dismissedProblem;problemCard.setVisibility(showProblem?View.VISIBLE:View.GONE);if(showProblem)problemCard.setText(issue.title(this)+t("  ·  查看详情  ›","  ·  View details  ›"));
   rate.setVisibility(ready?View.VISIBLE:View.GONE);if(ready&&home.getVisibility()==View.VISIBLE){rate.setText(traffic.sample(this,TunnelService.connectedSince));}else traffic.reset();
   String warning=ready&&!setup&&TunnelService.state.startsWith("已连接")?lineWarning(traffic.health()):null;
-  dial.show(setup||showProblem||warning!=null?DialView.Phase.ATTENTION:ready?DialView.Phase.CONNECTED:active?DialView.Phase.WORKING:DialView.Phase.IDLE,setup?t("取消 Tailscale 设置","Cancel Tailscale setup"):ready?t("断开连接","Disconnect"):active?t("取消连接","Cancel connection"):needsLogin?t("登录","Sign in to ")+requiredName:t("连接","Connect"));
+  dial.show(setup||showProblem||warning!=null?DialView.Phase.ATTENTION:ready?DialView.Phase.CONNECTED:active?DialView.Phase.WORKING:DialView.Phase.IDLE,setup?t("取消 Tailscale 设置","Cancel Tailscale setup"):ready?t("断开连接","Disconnect"):active?t("取消连接","Cancel connection"):needsLogin&&!automatic.isChecked()?t("登录","Sign in to ")+requiredName:t("连接","Connect"));
   status.setText(warning!=null?warning:setup?t("正在设置 Tailscale","Setting up Tailscale"):needsLogin&&"未连接".equals(TunnelService.state)?t("还没登录","Not signed in"):ServiceText.display(this,TunnelService.state));
   if(needsLogin){hint.setText(companySeed?t("登录公司账号后就能连接","Sign in to your company account to connect"):t("登录账号后就能连接","Sign in to your account to connect"));}signIn.setVisibility(needsLogin?View.VISIBLE:View.GONE);if(needsLogin)signIn.setText(t("登录","Sign in to ")+requiredName);
 
@@ -129,7 +129,7 @@ public final class MainActivity extends LocalizedActivity {
   hint=new TextView(this);hint.setGravity(Gravity.CENTER);hint.setTextSize(15);hint.setPadding(0,dp(6),0,0);hint.setTextColor(getColor(R.color.home_card_secondary));hero.addView(hint);duration=new Chronometer(this);duration.setGravity(Gravity.CENTER);duration.setVisibility(View.GONE);hero.addView(duration);
   dial.setOnClickListener(v -> {
    if (TunnelService.active) { dial.actionStarted();startService(new Intent(this,TunnelService.class).setAction("stop")); return; }
-   if(!requiredAccount.isEmpty()){accountPage(requiredAccount);return;}
+   if(!automatic.isChecked()&&!requiredAccount.isEmpty()){accountPage(requiredAccount);return;}
    Intent consent = VpnService.prepare(this);
    if (consent != null) startActivityForResult(consent, 1); else connect();
   });
@@ -362,7 +362,10 @@ public final class MainActivity extends LocalizedActivity {
   String reason=TunnelService.homeObservation;
   if(reason.equals("checking"))return t("正在判断当前网络…","Checking the current network…");
   if(reason.equals("wifi"))return t("已连上场景登记的 Wi-Fi","On a Wi-Fi registered for this scenario");
-  if(reason.equals("wifi_pending"))return t("暂时读不到 Wi-Fi 名称，保留当前场景","Wi-Fi name unavailable. Keeping the current scenario.");
+  if(reason.equals("country_failed"))return t("未查到出口地区，将自动重试","Could not determine the network region. Will retry.");
+  if(reason.equals("no_region"))return t("出口地区未绑定场景，保留当前场景","No scenario matches this region. Keeping the current one.");
+  if(reason.startsWith("suggest:"))return t("为避免反复切换，建议手动选择「","To avoid repeated switches, select “")+reason.substring(8)+t("」","” manually.");
+  if(reason.startsWith("failed:"))return t("自动切换失败，原连接仍在使用。建议检查「","Switch failed. Still connected. Check “")+reason.substring(7)+t("」","”.");
   if(reason.startsWith("region:")){String country=new java.util.Locale("",reason.substring(7)).getDisplayCountry(getResources().getConfiguration().getLocales().get(0));return t("网络出口地区：","Network exit region: ")+country;}
   if(reason.equals("unknown"))return t("未识别当前网络，暂沿用「","Network unidentified. Keeping “")+current+t("」","”");
   return t("等待判断当前网络","Waiting to identify the current network");
@@ -401,7 +404,7 @@ public final class MainActivity extends LocalizedActivity {
   if(updates!=null)updates.resume();
   if(!connectOnLaunch)return;
   connectOnLaunch=false;
-  if(TunnelService.active||!requiredAccount.isEmpty()||VpnService.prepare(this)!=null)return;
+  if(TunnelService.active||(!automatic.isChecked()&&!requiredAccount.isEmpty())||VpnService.prepare(this)!=null)return;
   try{if(MobileSelection.get(this).snapshot().getJSONArray("choices").length()>0)connect();}catch(Exception ignored){}
  }
  @Override protected void onDestroy() {
