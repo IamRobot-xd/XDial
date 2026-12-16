@@ -78,7 +78,8 @@ public final class ServiceText {
    case "暂时无法读取账号状态":return "Account status is temporarily unavailable";
    case "出口连接超时":return "Exit connection timed out";
    case "正在验证出口连接":return "Verifying exit connection";
-   case "出口未就绪，请检查 Tailscale 登录、授权和节点状态":return "Exit not ready. Check Tailscale sign-in, authorization and node status.";
+   case "出口未就绪，请检查线路配置和授权":return "Exit not ready. Check the line configuration and authorization.";
+   case "网络已变化":return "Network changed.";
    case "请等待连接就绪后选择场景":return "Wait for the connection before choosing a scenario.";
    case "已连接 · 手动选择":return "Connected · manual selection";
    case "线路身份变化，正在重新连接":return "Line identity changed. Reconnecting.";

@@ -564,8 +564,11 @@ func (l *Libbox) probeNetworkOutbound(ctx context.Context, g *lineNetworkGenerat
 		}
 	}
 	code := lineTLSReadinessFailureCode(requirement, value)
-	if err == nil && ctx.Err() != nil {
-		err = ctx.Err()
+	// A sibling address family can consume the remaining probe budget
+	// after a supported family authenticated. Cancellation still invalidates
+	// both results, as do the epoch and runtime checks below.
+	if ctxErr := ctx.Err(); err == nil && ctxErr != nil && (ctxErr != context.DeadlineExceeded || code != "") {
+		err = ctxErr
 	}
 	if err == nil {
 		err = g.checkEpoch()
