@@ -98,7 +98,7 @@ public final class TunnelService extends VpnService {
  private ScheduledFuture<?> surveyTick;
  private String candidateKey,candidateSSID,candidateCountry;
  private long candidateMode;
- private final CountryObservation region=new CountryObservation();
+ private final CountryObservation region=Libbox.newCountryObservation();
  private Libbox_ countryProbe;
  @Override public void onCreate(){super.onCreate();connectivity=getSystemService(ConnectivityManager.class);}
  @Override public int onStartCommand(Intent intent,int flags,int id) {

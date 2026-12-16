@@ -3,10 +3,14 @@ package libbox
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/netip"
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
 // ProbeAndroidUnderlayCountry is a bounded preparation lease, safe even when a
@@ -48,9 +52,32 @@ func (l *Libbox) androidCountry(systemDNSJSON string, timeoutMS int, evidence *o
 		return fmt.Errorf("protected country transport unavailable")
 	}
 	defer bootstrap.instance.Close()
-	return raceAndroidCountry(bootstrap.ctx, evidence, func(ctx context.Context, endpoint outboundAddressProbeEndpoint) ([]byte, error) {
-		return fetchOutboundProbe(ctx, bootstrap.outbound, endpoint, 1)
-	})
+	return raceAndroidCountry(bootstrap.ctx, evidence, bootstrap.fetchCountry)
+}
+
+// The address probe's lineResolved path deliberately requests IPv4. For
+// region detection resolve both families on the bootstrap Direct resolver,
+// keeping the hostname for TLS and the numeric fallback completely DNS-free.
+func (b *androidBootstrap) fetchCountry(ctx context.Context, endpoint outboundAddressProbeEndpoint) ([]byte, error) {
+	outbound := b.outbound
+	if endpoint.lineResolved {
+		addresses, err := b.router.Lookup(ctx, endpoint.destination.Fqdn, adapter.DNSQueryOptions{Transport: b.transport, DisableCache: true})
+		if err != nil || len(addresses) == 0 {
+			return nil, newOutboundAddressProbeError("dns-failed", fmt.Errorf("country lookup failed"))
+		}
+		outbound = androidCountryOutbound{Outbound: outbound, addresses: addresses}
+		endpoint.lineResolved = false
+	}
+	return fetchOutboundProbe(ctx, outbound, endpoint, 1)
+}
+
+type androidCountryOutbound struct {
+	adapter.Outbound
+	addresses []netip.Addr
+}
+
+func (o androidCountryOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	return N.DialParallel(ctx, o.Outbound, network, destination, o.addresses, o.addresses[0].Unmap().Is6(), 0)
 }
 
 // Android owns its service list. Only the fixed numeric destination skips DNS.
