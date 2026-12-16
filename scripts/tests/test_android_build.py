@@ -13,15 +13,21 @@ SPEC.loader.exec_module(build)
 
 class AndroidScenarioTests(unittest.TestCase):
     def test_wifi_name_observation(self):
+        self.run_observation("WifiNameObservation")
+
+    def test_country_observation(self):
+        self.run_observation("CountryObservation")
+
+    def run_observation(self, name):
         src = build.ROOT / "android/app/src"
         package = Path("java/com/xd/xdial/android")
         with tempfile.TemporaryDirectory() as classes:
             subprocess.run([
                 "javac", "-d", classes,
-                src / "main" / package / "WifiNameObservation.java",
-                src / "test" / package / "WifiNameObservationTest.java",
+                src / "main" / package / f"{name}.java",
+                src / "test" / package / f"{name}Test.java",
             ], check=True)
-            subprocess.run(["java", "-cp", classes, "com.xd.xdial.android.WifiNameObservationTest"], check=True)
+            subprocess.run(["java", "-cp", classes, f"com.xd.xdial.android.{name}Test"], check=True)
 
 
 class VersionContract(unittest.TestCase):

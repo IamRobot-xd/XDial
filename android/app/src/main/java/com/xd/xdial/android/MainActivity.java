@@ -362,7 +362,7 @@ public final class MainActivity extends LocalizedActivity {
   String reason=TunnelService.homeObservation;
   if(reason.equals("checking"))return t("正在判断当前网络…","Checking the current network…");
   if(reason.equals("wifi"))return t("已连上场景登记的 Wi-Fi","On a Wi-Fi registered for this scenario");
-  if(reason.equals("country_failed"))return t("未查到出口地区，将自动重试","Could not determine the network region. Will retry.");
+  if(reason.equals("country_failed"))return t("未查到出口地区，沿用「"+current+"」，可手动选择","Region unknown. Keeping “"+current+"”. You can choose manually.");
   if(reason.equals("no_region"))return t("出口地区未绑定场景，保留当前场景","No scenario matches this region. Keeping the current one.");
   if(reason.startsWith("suggest:"))return t("为避免反复切换，建议手动选择「","To avoid repeated switches, select “")+reason.substring(8)+t("」","” manually.");
   if(reason.startsWith("failed:"))return t("自动切换失败，原连接仍在使用。建议检查「","Switch failed. Still connected. Check “")+reason.substring(7)+t("」","”.");
