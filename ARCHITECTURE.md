@@ -632,14 +632,25 @@ DNS fallback transport，用户流量的 DNS 分流仍由 sing-box 裁决。禁�
 TLS 验证。Android 10 及以上用 `DnsResolver.query` 查询 A 记录，旧版用
 `Network.getAllByName`。缺少绑定网络时禁止回退到默认网络，避免解析进入自身 TUN。
 
-Android 与 iOS 同样分工：自动场景的“Wi-Fi > 地区”优先级由 `core/mobile` 场景控制器裁决，
-平台只上报 Wi-Fi 名称和出口地区；场景模板、已有 VPN 账号的查看与修改、Tailscale 出口保存、公司预置
+Android 自动场景由 `core/mobile` 优先匹配已登记的 Wi-Fi，未命中时按底层网络出口地区判断。
+Android 上报 Wi-Fi 名称和出口地区，连接期间还提供接口名与默认网关集合。Go 将路径和
+Wi-Fi 名称合成摘要，只在同一网络上限制十分钟内自动切回刚离开的场景。
+
+Android 在同一底层 Network、接口和默认网关下，短暂读不到 Wi-Fi 名称时沿用最近一次
+真实读数，最多 15 秒。空读数不延长有效期，新名称立即生效。首次读不到名称、读数过期、
+网络变化、定位关闭或权限不足时，不沿用旧名称。断开时清除这份内存记录。
+
+连接前先选场景，再检查所选场景的账号。验证出口期间继续观察网络，若选中了其他场景，
+取消未就绪的尝试并重新连接。连接成功后主动复查，在线切换时由原连接继续承载流量，
+直至候选就绪。需要更换线路身份时按重连流程处理。
+
+场景模板、已有 VPN 账号的查看与修改、Tailscale 出口保存、公司预置
 读取都在平台层实现，与 iOS 的 `ScenarioTemplate`、`AppState` 账号与出口处理、`MobileSeed` 对应。
 模板挑选代理线路时，能否生成出站由核心现有的 `GenerateConnectionPlan` 判定。
 公司预置与其他平台共用同一份 `Seed.json`，构建时注入，代码不含公司内容。
 
 当前已完成隔离模拟器 Direct 的 DNS/HTTPS 接入验收，以及连接中换网的网络恢复：两台
 Android 12 真机来回切换 Wi-Fi 后保持可用，断开时立即释放 TUN；入口关闭时停止其
-packet reader，同一 TUN 不留第二个读取者。协议自建 socket、登录、连接中的自动场景
-观察与 Apple 控制面迁移尚未交付，详见
+packet reader，同一 TUN 不留第二个读取者。连接中的自动场景观察已交付。
+协议自建 socket、登录与 Apple 控制面迁移的进度详见
 [全平台计划](docs/plans/cross-platform.md)与[Android 验收](docs/verification/android-checkpoint.md)。
