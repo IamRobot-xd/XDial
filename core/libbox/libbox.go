@@ -337,7 +337,13 @@ func (l *Libbox) SetDefaultInterface(name string, index int) {
 	l.mu.Unlock()
 	platform.setDefaultInterface(name, index)
 	if anyConnect != nil {
-		anyConnect.observeUnderlay(platform.underlay(), nil)
+		underlay := platform.underlay()
+		l.mu.Lock()
+		if anyConnect == l.activeAnyConnectCapability && platform == l.platform && l.activeNetworkReadiness == nil {
+			anyConnect.observeUnderlay(underlay, nil)
+			l.bindLineHealthLocked(platform.healthNetwork())
+		}
+		l.mu.Unlock()
 	}
 	if tailscalePlatform != nil && tailscalePlatform != platform {
 		tailscalePlatform.setDefaultInterface(name, index)
@@ -1398,6 +1404,7 @@ type diagnostics struct {
 	Bridge                engine.VPNBridgeStats         `json:"bridge"`
 	AnyConnectOutbound    anyConnectOutboundDiagnostics `json:"anyconnect_outbound"`
 	UnderlayDNS           underlayDNSDiagnostics        `json:"underlay_dns"`
+	LineHealth            *lineHealthSnapshot           `json:"line_health,omitempty"`
 	EnterpriseDNS         enterpriseDNSDiagnostics      `json:"enterprise_dns"`
 	RuleSetRefresh        ruleSetRefreshDiagnostics     `json:"rule_set_refresh"`
 	LastError             string                        `json:"last_error,omitempty"`
@@ -1432,6 +1439,7 @@ func (l *Libbox) Diagnostics() string {
 		AnyConnectOutbound:    runtimeSnapshot.AnyConnectOutbound,
 		UnderlayDNS:           runtimeSnapshot.UnderlayDNS,
 		EnterpriseDNS:         runtimeSnapshot.EnterpriseDNS,
+		LineHealth:            l.anyConnectLine.healthSnapshot(),
 		RuleSetRefresh:        runtimeSnapshot.RuleSetRefresh,
 		LastError:             l.lastError,
 		AnyConnect:            l.anyConnectDiagnostics,
@@ -1905,6 +1913,7 @@ func (l *Libbox) coldStart(
 			}
 			l.generation++
 			l.boxGeneration++
+			l.bindActiveHealthLocked()
 			monitoredGeneration := l.generation
 			monitoredSession := l.session
 			cb := l.cb
@@ -3233,6 +3242,7 @@ func (l *Libbox) CommitPreparedSwitch() error {
 		l.tailscaleRuntimeIdentity = ""
 		l.tailscaleEndpointTag = ""
 	}
+	l.bindActiveHealthLocked()
 	l.retiredSwitch = retired
 	l.switchCommitInProgress = false
 	commitDone := l.switchCommitDone

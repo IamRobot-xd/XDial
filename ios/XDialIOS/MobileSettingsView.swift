@@ -10,6 +10,7 @@ struct MobileSettingsView: View {
     @ObservedObject private var location = LocationScenarios.shared
     @State private var timelineSnapshot: ConnectionTimeline.File?
     @State private var runtimeDiagnosticSummary: String?
+    @State private var diagnosticHealth: LineHealth?
     @State private var exportDocument: MobileJSONDocument?
     @State private var isExporting = false
     @State private var isImporting = false
@@ -210,8 +211,10 @@ struct MobileSettingsView: View {
         .task(id: diagnosticsTimelineRefreshKey) {
             async let timeline = app.connectionTimelineSnapshot()
             async let runtime = app.runtimeDiagnosticSummary()
+            async let totals = app.trafficTotals()
             timelineSnapshot = await timeline
             runtimeDiagnosticSummary = await runtime
+            diagnosticHealth = (await totals)?.health.flatMap(LineHealth.init(rawValue:))
         }
     }
 
@@ -465,7 +468,8 @@ struct MobileSettingsView: View {
 
     private var diagnosticStatus: String {
         switch app.engine.status {
-        case "connected": return app.tr("已连接", "Connected")
+        case "connected":
+            return diagnosticHealth?.title(isChinese: app.language == .zh) ?? app.tr("已连接", "Connected")
         case "connecting": return app.tr("正在连接", "Connecting")
         case "action-required": return app.tr("需要登录 Tailscale", "Tailscale sign-in required")
         case "disconnecting": return app.tr("正在断开", "Disconnecting")
