@@ -2,6 +2,7 @@ package libbox
 
 import (
 	stdjson "encoding/json"
+	"fmt"
 	"net"
 	"net/netip"
 	"runtime"
@@ -762,4 +763,18 @@ func (p *xdPlatformInterface) underlay() lineNetworkUnderlay {
 		defaultInterface: lineNetworkInterfaceKey(defaultInterface.Index, defaultInterface.Name),
 		interfaces:       interfaces,
 	}
+}
+
+// The default interface can retain its index through a new address lease.
+// This in-memory identity never appears in a diagnostic snapshot.
+func (p *xdPlatformInterface) healthNetwork() string {
+	if p == nil {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.defaultInterface == nil {
+		return ""
+	}
+	return fmt.Sprint(p.defaultInterface.Index, ":", p.defaultInterface.Name, ":", p.defaultInterface.Addresses)
 }

@@ -675,10 +675,12 @@ struct ConfiguredDataPathResult: Sendable {
 struct TrafficTotals: Decodable, Sendable, Equatable {
     let uploadBytes: Int64
     let downloadBytes: Int64
+    var health: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case uploadBytes = "upload_bytes"
         case downloadBytes = "download_bytes"
+        case health
     }
 }
 
@@ -991,6 +993,9 @@ enum TunnelDiagnosticFormatter {
                 if queries > 0 || errors > 0 || timeouts > 0 || auxErrors > 0 {
                     parts.append("dns_ac=\(queries)/e\(errors)/t\(timeouts)/a\(auxErrors)")
                 }
+            }
+            if let health = EngineRuntimeDiagnosticFormatter.healthSummary(from: engine) {
+                parts.append(health)
             }
             if let refresh = engine["rule_set_refresh"] as? [String: Any] {
                 let ok = number(refresh["succeeded"])

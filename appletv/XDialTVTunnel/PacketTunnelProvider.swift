@@ -1017,7 +1017,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             case .idle, nil:
                 break
             }
-        case .lineReconnecting, .lineConnected, .lineWaiting:
+        case .lineReconnecting, .lineConnected, .lineWaiting, .lineHealth:
             guard phase(for: generation) == .running,
                   let stage = event.timelineStage else { return }
             recordTimeline(stage, result: event.timelineResult, detail: event.timelineDetail)

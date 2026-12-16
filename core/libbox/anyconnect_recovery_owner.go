@@ -189,10 +189,7 @@ func (c *anyConnectRuntimeCapability) ensureTransport(ctx context.Context, force
 			c.mu.Unlock()
 			return nil
 		}
-		work = &anyConnectRecovery{done: make(chan struct{}), settled: make(chan struct{})}
-		c.lastRecoverySettled = work.settled
-		c.recovery = work
-		go c.runRecovery(work)
+		work = c.startRecoveryLocked()
 	}
 	c.mu.Unlock()
 	select {
@@ -201,6 +198,14 @@ func (c *anyConnectRuntimeCapability) ensureTransport(ctx context.Context, force
 	case <-work.done:
 		return work.err
 	}
+}
+
+func (c *anyConnectRuntimeCapability) startRecoveryLocked() *anyConnectRecovery {
+	work := &anyConnectRecovery{done: make(chan struct{}), settled: make(chan struct{})}
+	c.lastRecoverySettled = work.settled
+	c.recovery = work
+	go c.runRecovery(work)
+	return work
 }
 
 func (c *anyConnectRuntimeCapability) runRecovery(work *anyConnectRecovery) {
