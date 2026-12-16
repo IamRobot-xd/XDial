@@ -183,10 +183,11 @@ func (r *enterpriseResolver) race(ctx context.Context, wire []byte, msg *mDNS.Ms
 				return nil, ctx.Err()
 			}
 			active--
-			// A server-local error must not beat a usable reply from a
+			// A server-local error (SERVFAIL, or REFUSED by a server that does
+			// not serve this zone) must not beat a usable reply from a
 			// sibling. Preserve its RCODE if no server can answer. A real
 			// negative answer (NXDOMAIN/NODATA) is final.
-			if a.err == nil && a.response.Rcode == mDNS.RcodeServerFailure {
+			if a.err == nil && (a.response.Rcode == mDNS.RcodeServerFailure || a.response.Rcode == mDNS.RcodeRefused) {
 				serverFailure = a.response
 				a.err = errMobileDNSFailed
 			}

@@ -129,8 +129,8 @@ func TestEnterpriseResolverPenalizesOnlyFailedServer(t *testing.T) {
 	}
 }
 
-func TestEnterpriseResolverRetriesServerFailureButNotNXDOMAIN(t *testing.T) {
-	for _, code := range []int{mDNS.RcodeServerFailure, mDNS.RcodeNameError} {
+func TestEnterpriseResolverRetriesServerFailureAndRefusedButNotNXDOMAIN(t *testing.T) {
+	for _, code := range []int{mDNS.RcodeServerFailure, mDNS.RcodeRefused, mDNS.RcodeNameError} {
 		servers := anyConnectDNSServers([]string{"10.0.0.1", "10.0.0.2"})
 		var calls atomic.Int32
 		r := newEnterpriseResolver(servers, func(_ context.Context, addr netip.Addr, _ []byte, q *mDNS.Msg) (*mDNS.Msg, error) {
@@ -144,7 +144,7 @@ func TestEnterpriseResolverRetriesServerFailureButNotNXDOMAIN(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if code == mDNS.RcodeServerFailure && (calls.Load() != 2 || a.Rcode != mDNS.RcodeSuccess) {
+		if code != mDNS.RcodeNameError && (calls.Load() != 2 || a.Rcode != mDNS.RcodeSuccess) {
 			t.Fatal("server failure prevented failover")
 		}
 		if code == mDNS.RcodeNameError && (calls.Load() != 1 || a.Rcode != code) {
