@@ -48,13 +48,17 @@ final class CompanySeed {
 
  static String bundledDocument(Context context)throws IOException{
   if(!bundled(context))return "";
-  try(InputStream input=context.getAssets().open(ASSET);ByteArrayOutputStream bytes=new ByteArrayOutputStream()){
+  return new String(readAsset(context,ASSET,MAX_BYTES),StandardCharsets.UTF_8);
+ }
+
+ private static byte[] readAsset(Context context,String path,long limit)throws IOException{
+  try(InputStream input=context.getAssets().open(path);ByteArrayOutputStream bytes=new ByteArrayOutputStream()){
    byte[] buffer=new byte[8192];int count;
    while((count=input.read(buffer))!=-1){
-    if(bytes.size()+count>MAX_BYTES)throw new IOException("Seed too large");
+    if(bytes.size()+count>limit)throw new IOException("Bundled asset too large");
     bytes.write(buffer,0,count);
    }
-   return new String(bytes.toByteArray(),StandardCharsets.UTF_8);
+   return bytes.toByteArray();
   }
  }
 
@@ -77,6 +81,15 @@ final class CompanySeed {
    profile.put("region_scenarios",regions);
   }
   return profile.toString();
+ }
+
+ // Called on the connection worker before startup and candidate preparation.
+ // An absent or unreadable asset leaves ordinary online acquisition available.
+ static void seedRules(Context context,String profile){
+  Libbox.seedAndroidRuleSets(profile,context.getNoBackupFilesDir().getAbsolutePath(),(name,limit)->{
+   try{return readAsset(context,"PrivateConfig/RuleSets/"+name,limit);}
+   catch(IOException unavailable){return null;}
+  });
  }
 
  private static boolean hasScenario(JSONObject profile,String id){
