@@ -42,6 +42,11 @@ final class CompanySeed {
 
  /** The bundled seed's profile, or "" when this build carries none. */
  static String bundledProfile(Context context)throws Exception{
+  String seed=bundledDocument(context);
+  return seed.isEmpty()?"":profile(seed);
+ }
+
+ static String bundledDocument(Context context)throws IOException{
   if(!bundled(context))return "";
   try(InputStream input=context.getAssets().open(ASSET);ByteArrayOutputStream bytes=new ByteArrayOutputStream()){
    byte[] buffer=new byte[8192];int count;
@@ -49,7 +54,7 @@ final class CompanySeed {
     if(bytes.size()+count>MAX_BYTES)throw new IOException("Seed too large");
     bytes.write(buffer,0,count);
    }
-   return profile(new String(bytes.toByteArray(),StandardCharsets.UTF_8));
+   return new String(bytes.toByteArray(),StandardCharsets.UTF_8);
   }
  }
 
