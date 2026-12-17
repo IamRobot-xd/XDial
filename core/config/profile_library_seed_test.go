@@ -122,3 +122,42 @@ func TestSeedFetchUsesLocalVPNIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestSeedFetchGlobalGroups(t *testing.T) {
+	for _, kind := range []string{"selector", "urltest"} {
+		t.Run(kind, func(t *testing.T) {
+			lines := `{"id":"proxy","type":"anytls","enabled":true,"anytls_server":"proxy.invalid","anytls_port":443,"anytls_password":"fixture"},{"id":"group","type":"` + kind + `","enabled":true,"group_members":["proxy"]}`
+			seed := strings.Replace(fetchSeed, `"lines":[`, `"lines":[`+lines+",", 1)
+			seed = strings.Replace(seed, `"fetch_line_id":"corp"`, `"fetch_line_id":"group"`, 1)
+			for _, tc := range []struct{ name, lines, want string }{
+				{"available", lines, "group"},
+				{"disabled member", strings.Replace(lines, `"enabled":true`, `"enabled":false`, 1), "direct"},
+				{"empty", strings.Replace(lines, `["proxy"]`, `[]`, 1), "direct"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					original := strings.Replace(libraryLegacy, `"lines":[`, `"lines":[`+tc.lines+",", 1)
+					original = strings.Replace(original, `"rule_sets":[]`, `"rule_sets":[{"id":"r","type":"url","url":"https://rules.invalid/r","enabled":true}]`, 1)
+					raw, err := NewProfileLibrary(original)
+					if err != nil {
+						t.Fatal(err)
+					}
+					migrated, err := MigrateProfileLibraryFetchLines(raw, seed)
+					if err != nil {
+						t.Fatal(err)
+					}
+					runtime, err := ProfileLibraryRuntime(migrated)
+					if err != nil {
+						t.Fatal(err)
+					}
+					p, err := ParseRuntimeProfile([]byte(runtime))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := p.FindRuleSet("r").EffectiveFetchLineID(); got != tc.want {
+						t.Fatalf("got %q, want %q", got, tc.want)
+					}
+				})
+			}
+		})
+	}
+}

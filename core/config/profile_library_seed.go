@@ -53,6 +53,24 @@ func MigrateProfileLibraryFetchLines(raw, seedJSON string) (string, error) {
 		if err := json.Unmarshal(libraryJSON(record.Profile), &local); err != nil {
 			return "", err
 		}
+		// Groups are global and can refer to members from multiple records.
+		// Keep ordinary lines and VPN gateway matching scoped to the local record.
+		var catalog Profile
+		if len(l.Groups) != 0 {
+			if err := json.Unmarshal(l.runtime()["lines"], &catalog.Lines); err != nil {
+				return "", err
+			}
+		}
+		resolve := func(id string) string {
+			if source := p.FindLine(id); source != nil && source.IsGroup() {
+				group := catalog.FindLine(id)
+				if !source.Enabled || group == nil || group.Type != source.Type || validateGroupReferences(&catalog, group, true) != nil {
+					return ""
+				}
+				return id
+			}
+			return seedFetchLine(p, &local, id)
+		}
 		rules := libraryObjects(record.Profile, "rule_sets")
 		changed := false
 		for _, rule := range rules {
@@ -65,7 +83,7 @@ func MigrateProfileLibraryFetchLines(raw, seedJSON string) (string, error) {
 			if shipped.URL == "" || libraryString(rule, "url") != shipped.URL {
 				continue
 			}
-			target := seedFetchLine(p, &local, shipped.EffectiveFetchLineID())
+			target := resolve(shipped.EffectiveFetchLineID())
 			current := strings.TrimSpace(libraryString(rule, "fetch_line_id"))
 			if current == "" {
 				current = builtinDirectLineID
@@ -74,7 +92,7 @@ func MigrateProfileLibraryFetchLines(raw, seedJSON string) (string, error) {
 				continue
 			}
 			for _, old := range history {
-				if current == old || current == seedFetchLine(p, &local, old) {
+				if current == old || current == resolve(old) {
 					rule["fetch_line_id"] = libraryJSON(target)
 					changed = true
 					break

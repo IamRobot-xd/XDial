@@ -116,7 +116,18 @@ final class ProfileStore {
   if(!storeAbsent(file)){
    String library=decrypt(file.readFully(),true);Libbox.profileLibrarySummary(library);
    String migrated=migrateSeed(library);
-   if(!library.equals(migrated))writeLibrary(migrated);
+   if(!library.equals(migrated)){
+    // Only this optional upgrade can fall back to a verified original.
+    // Do not mark it checked until the replacement is durable.
+    try{
+     writeLibrary(migrated);
+     // AtomicFile.finishWrite can log a failed rename without throwing.
+     if(!migrated.equals(decrypt(file.readFully(),true)))return library;
+    }catch(Exception unavailable){
+     android.util.Log.w("XDialSeed","Cannot save rule download migration; will retry");
+     return library;
+    }
+   }
    if(context!=null)seedChecked=true;
    return migrated;
   }
